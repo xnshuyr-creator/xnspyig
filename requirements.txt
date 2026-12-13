@@ -1,0 +1,6 @@
+instagrapi
+Pillow
+requests
+urllib3
+gTTS
+imageio-ffmpeg
