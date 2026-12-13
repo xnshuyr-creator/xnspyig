@@ -1,4 +1,5 @@
 import json
+import os
 import random
 import re
 import shutil
@@ -9,7 +10,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import os
 import uuid
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +23,7 @@ from instagrapi.exceptions import FeedbackRequired, LoginRequired, PleaseWaitFew
 STOP_EXCEPTIONS = (PleaseWaitFewMinutes, FeedbackRequired, LoginRequired)
 HOST = '0.0.0.0'
 PORT = int(os.environ.get('PORT', 8765))
+PANEL_PASSWORD = 'XNSIGV3'
 SAAVN_API_BASE = 'https://newsvaan-1.onrender.com'
 XYT_API_BASE = 'https://xnsapi.up.railway.app'
 XYT_API_KEY = '887a074a7da4a38ceea267bae71191821789b36279dd651fbc18615388901b8d'
@@ -652,7 +653,6 @@ class Engine:
 
         size_mb = raw_mp4.stat().st_size / (1024 * 1024)
 
-        # If already under ~32MB, fast remux with H.264 copy + AAC + faststart
         if size_mb <= (target_mb - 3.0):
             res = subprocess.run(
                 [
@@ -669,7 +669,6 @@ class Engine:
             if res.returncode == 0 and out_mp4.exists() and out_mp4.stat().st_size > 10_000:
                 return out_mp4
 
-        # Compress to 480p H.264 + AAC under target_mb
         dur = float(duration_sec or 0)
         if dur > 1.0:
             target_total_kbps = int((target_mb * 8192 * 0.88) / dur)
@@ -1642,30 +1641,63 @@ class Engine:
                 return {'ok': False, 'error': f'Admin @{clean_admin} verify nahi ho paya: {type(e).__name__}'}
 
         try:
-            thread = inspector_cl.direct_thread(parts[2], amount=10)
-            if len(thread.users) < 2:
-                return {'ok': False, 'error': f'Group check failed: API returned {len(thread.users)} other users.'}
-            thread_id = str(thread.id)
-            thread_title = thread.thread_title or f'Group {thread_id}'
-
-            for u in thread.users:
-                self.user_cache[str(u.pk)] = u.username
-
+            target_tid_str = parts[2]
+            thread_id = ''
+            thread_title = ''
             initial_targets = []
             initial_seen = set()
-            for m in (thread.messages or []):
-                if getattr(m, 'id', None):
-                    mid = str(m.id)
-                    initial_seen.add(mid)
-                    uid = str(getattr(m, 'user_id', ''))
-                    initial_targets.append({
-                        'id': mid,
-                        'user_id': uid,
-                        'username': self.user_cache.get(uid, uid or 'member'),
-                        'text': (getattr(m, 'text', '') or '[media/msg]')[:35],
-                        'client_context': str(getattr(m, 'client_context', '')),
-                        'raw_msg': m,
-                    })
+
+            try:
+                thread = inspector_cl.direct_thread(target_tid_str, amount=10)
+                if len(thread.users) < 2:
+                    return {'ok': False, 'error': f'Group check failed: API returned {len(thread.users)} other users.'}
+                thread_id = str(thread.id)
+                thread_title = thread.thread_title or f'Group {thread_id}'
+
+                for u in thread.users:
+                    self.user_cache[str(u.pk)] = u.username
+
+                for m in (thread.messages or []):
+                    if getattr(m, 'id', None):
+                        mid = str(m.id)
+                        initial_seen.add(mid)
+                        uid = str(getattr(m, 'user_id', ''))
+                        initial_targets.append({
+                            'id': mid,
+                            'user_id': uid,
+                            'username': self.user_cache.get(uid, uid or 'member'),
+                            'text': (getattr(m, 'text', '') or '[media/msg]')[:35],
+                            'client_context': str(getattr(m, 'client_context', '')),
+                            'raw_msg': m,
+                        })
+            except Exception:
+                # Fallback: Web URL thread ID par 403 aaye toh inbox se group match karo
+                inbox_res = inspector_cl.private_request('direct_v2/inbox/', params={'limit': '30', 'thread_message_limit': '10'})
+                matched_th = None
+                for th in inbox_res.get('inbox', {}).get('threads', []):
+                    if str(th.get('thread_id', '')) == target_tid_str or str(th.get('thread_v2_id', '')) == target_tid_str:
+                        matched_th = th
+                        break
+                if not matched_th:
+                    raise RuntimeError('Group inbox mein nahi mila (check karo ki bot group mein added hai).')
+
+                thread_id = str(matched_th.get('thread_id'))
+                thread_title = (matched_th.get('thread_title') or '').strip() or f'Group {thread_id}'
+                for u in matched_th.get('users', []):
+                    self.user_cache[str(u.get('pk', ''))] = u.get('username', '')
+                for it in matched_th.get('items', []):
+                    iid = str(it.get('item_id', ''))
+                    if iid:
+                        initial_seen.add(iid)
+                        uid = str(it.get('user_id', ''))
+                        initial_targets.append({
+                            'id': iid,
+                            'user_id': uid,
+                            'username': self.user_cache.get(uid, uid or 'member'),
+                            'text': (it.get('text') or '[media/msg]')[:35],
+                            'client_context': str(it.get('client_context', '')),
+                            'raw_dict': it,
+                        })
         except Exception as e:
             return {'ok': False, 'error': f'Group verify error: {type(e).__name__} - {e}'}
 
@@ -2113,7 +2145,7 @@ class Engine:
             except Exception as e:
                 self._reply_by_mode(tid, f'❌ Session Login Failed: {type(e).__name__}', m_item, cl)
 
-        # 6. !showbots -> Show all connected sessions as numbered @username
+        # 6. !showbots
         elif lower_cmd == '!showbots':
             with self.lock:
                 accs = list(self.accounts)
@@ -2126,7 +2158,7 @@ class Engine:
                 lines.append(f"{idx}. @{a['username']}{role_tag}")
             self._reply_by_mode(tid, '\n'.join(lines), m_item, cl)
 
-        # 7. !delbot @user (or <num>) -> Remove an extra bot session live
+        # 7. !delbot @user
         elif lower_cmd.startswith('!delbot'):
             if sender_pk != adm_pk:
                 self._reply_by_mode(tid, '❌ Only Main Admin can remove bot sessions.', m_item, cl)
@@ -2154,7 +2186,7 @@ class Engine:
                 cl
             )
 
-        # 8. !mainbot @user (or <num>) -> Promote any connected bot to Main Bot
+        # 8. !mainbot @user
         elif lower_cmd.startswith('!mainbot'):
             if sender_pk != adm_pk:
                 self._reply_by_mode(tid, '❌ Only Main Admin can switch Main Bot.', m_item, cl)
@@ -2178,7 +2210,7 @@ class Engine:
                 cl
             )
 
-        # 9. !botstat -> Live status & stats card of every connected bot
+        # 9. !botstat
         elif lower_cmd == '!botstat':
             with self.lock:
                 accs = list(self.accounts)
@@ -2200,7 +2232,7 @@ class Engine:
                 lines.append(f"{idx}. {icon} {crown}@{a['username']} | {st_label} | Sent:{a['sent']} Fail:{a['failed']}")
             self._reply_by_mode(tid, '\n'.join(lines), m_item, cl)
 
-        # 10. !rotate on/off -> Round-robin bot rotation in !eco mode
+        # 10. !rotate on/off
         elif lower_cmd.startswith('!rotate'):
             arg = raw_text[7:].strip().lower()
             if arg == 'on':
@@ -2216,7 +2248,7 @@ class Engine:
                     cur = 'ON' if self.rotate_mode else 'OFF'
                 self._reply_by_mode(tid, f'ℹ️ Rotate Mode currently {cur}. Use: !rotate on / !rotate off', m_item, cl)
 
-        # 11. !say @bot <msg> -> Speak custom message from a specific bot
+        # 11. !say @bot <msg>
         elif lower_cmd.startswith('!say '):
             parts_s = raw_text[5:].strip().split(maxsplit=1)
             if len(parts_s) < 2 or not parts_s[1].strip():
@@ -2278,7 +2310,7 @@ class Engine:
                 lines.append(f"{idx}. {k} -> {v}")
             self._reply_by_mode(tid, '\n'.join(lines), m_item, cl)
 
-        # 15. !clone @user -> Clone user's name, bio & DP onto Main Bot
+        # 15. !clone @user
         elif lower_cmd.startswith('!clone '):
             target_u = raw_text[7:].strip().lstrip('@')
             if not target_u:
@@ -2291,7 +2323,7 @@ class Engine:
             except Exception as e:
                 self._reply_by_mode(tid, f'❌ Clone Failed (@{target_u}): {e}', m_item, cl)
 
-        # 16. !res (or !res @bot) -> Reset cloned bot back to original profile
+        # 16. !res
         elif lower_cmd == '!res' or lower_cmd.startswith('!res '):
             bot_arg = raw_text[4:].strip()
             ok, msg_res = self._reset_bots_profile(specific_bot_ident=bot_arg, all_bots=False)
@@ -2300,7 +2332,7 @@ class Engine:
             else:
                 self._reply_by_mode(tid, f'⚠️ {msg_res}', m_item, cl)
 
-        # 17. !cloneall @user -> Clone user onto ALL connected bots
+        # 17. !cloneall @user
         elif lower_cmd.startswith('!cloneall '):
             target_u = raw_text[10:].strip().lstrip('@')
             if not target_u:
@@ -2315,7 +2347,7 @@ class Engine:
             except Exception as e:
                 self._reply_by_mode(tid, f'❌ CloneAll Failed (@{target_u}): {e}', m_item, cl)
 
-        # 18. !resall -> Reset ALL cloned bots back to original profiles
+        # 18. !resall
         elif lower_cmd == '!resall':
             ok, msg_res = self._reset_bots_profile(all_bots=True)
             if ok:
@@ -2369,7 +2401,7 @@ class Engine:
             self.set_name_lock('', enable=False)
             self._reply_by_mode(tid, '🔓 NC Guard Unlocked! Group name is now free.', m_item, cl)
 
-        # 24. !poll <question> ! <options_count> ! <send_count>
+        # 24. !poll
         elif lower_cmd.startswith('!poll '):
             body = raw_text[6:].strip()
             parts_p = [p.strip() for p in body.split('!')]
@@ -2457,7 +2489,7 @@ class Engine:
             else:
                 self._safe_song_task(song_q, sender_name, cl, tid, m_item)
 
-        # 29b. !xyt <song name> (XNS YOUTUBE API v4.0 Video Search & Auto-Compressed MP4)
+        # 29b. !xyt <song name>
         elif lower_cmd.startswith('!xyt'):
             yt_q = raw_text[4:].strip()
             if not yt_q:
@@ -2552,7 +2584,7 @@ class Engine:
                 cl
             )
 
-        # 35. !sall or !stopreact -> Stops all bots from reacting
+        # 35. !sall or !stopreact
         elif lower_cmd in ('!sall', '!stopreact'):
             with self.lock:
                 prev_emoji = self.auto_react_emoji
@@ -2568,7 +2600,7 @@ class Engine:
             self.task_stop_event.set()
             self._reply_by_mode(tid, '⏹️ Active blast task stopped.', m_item, cl)
 
-        # 37. !help -> Shows XNS V2 IG Page 1 and stores exact item_id for !p 2..6 editing
+        # 37. !help
         elif lower_cmd == '!help':
             help_txt = self._get_help_page_text(1)
             with self.lock:
@@ -2591,7 +2623,7 @@ class Engine:
                 }
             self.add_log('INFO', f'[HELP] Page 1 sent (item_id: {sent_id or "pending"})')
 
-        # 38. !p <page> -> Edits the exact same !help message in-place
+        # 38. !p <page>
         elif lower_cmd.startswith('!p'):
             p_raw = raw_text[2:].strip().split()
             if not p_raw or not p_raw[0].isdigit():
@@ -2678,7 +2710,6 @@ class Engine:
                             continue
                         self.seen_chat_msg_ids.add(mid)
 
-                    # Ignore bot's own outgoing messages for auto-reply loops
                     if sender_pk not in bot_pks and raw_text and ar_map and not raw_text.startswith('!'):
                         low_msg = raw_text.lower()
                         for trig_k, resp_v in ar_map.items():
@@ -2716,7 +2747,6 @@ class Engine:
             except Exception:
                 pass
 
-            # Overclocked 80ms cadence per staggered worker
             self.stop_event.wait(timeout=0.08)
 
     def _spawn_userbot_poll_agents(self, num_agents=10):
@@ -2984,9 +3014,185 @@ HTML_PAGE = r"""<!DOCTYPE html>
     justify-content: center;
   }
 
+  /* PASSWORD GATE OVERLAY */
+  .auth-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    background: rgba(4, 7, 13, 0.96);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    transition: opacity 0.55s ease, visibility 0.55s ease;
+  }
+
+  .auth-overlay.hidden {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  .auth-box {
+    width: 100%;
+    max-width: 440px;
+    background: rgba(13, 19, 30, 0.9);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 24px;
+    padding: 32px 26px;
+    text-align: center;
+    box-shadow: 0 25px 60px rgba(0, 0, 0, 0.8), 0 0 35px rgba(56, 189, 248, 0.15);
+    animation: fadeIn 0.4s ease-out;
+  }
+
+  .auth-badge {
+    display: inline-block;
+    padding: 5px 12px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 1.4px;
+    background: rgba(168, 85, 247, 0.16);
+    border: 1px solid rgba(168, 85, 247, 0.45);
+    color: #d8b4fe;
+    margin-bottom: 14px;
+  }
+
+  .auth-title {
+    font-size: 21px;
+    font-weight: 800;
+    margin: 0 0 8px 0;
+    background: linear-gradient(90deg, #34d399, #38bdf8, #c084fc);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
+  .auth-sub {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-bottom: 22px;
+  }
+
+  .auth-input-wrap {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+
+  .auth-input-wrap input {
+    text-align: center;
+    letter-spacing: 2.5px;
+    font-weight: 800;
+    font-size: 14px;
+    border-color: rgba(56, 189, 248, 0.35);
+  }
+
+  .auth-btn {
+    width: 100%;
+    padding: 13px;
+    border-radius: 13px;
+    border: none;
+    font-size: 12.5px;
+    font-weight: 800;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    cursor: pointer;
+    background: linear-gradient(135deg, #10b981, #0ea5e9);
+    color: #03150e;
+    box-shadow: 0 8px 24px rgba(16, 185, 129, 0.35);
+    transition: transform 0.2s ease, box-shadow 0.2s ease;
+  }
+
+  .auth-btn:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 10px 30px rgba(16, 185, 129, 0.5);
+  }
+
+  .auth-err {
+    margin-top: 12px;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #fb7185;
+    min-height: 18px;
+  }
+
+  @keyframes shakeBox {
+    0%, 100% { transform: translateX(0); }
+    20%, 60% { transform: translateX(-9px); }
+    40%, 80% { transform: translateX(9px); }
+  }
+
+  .shake {
+    animation: shakeBox 0.38s ease;
+    border-color: #f43f5e !important;
+    box-shadow: 0 0 28px rgba(244, 63, 94, 0.45) !important;
+  }
+
+  /* WELCOME ANIMATION SCREEN */
+  .welcome-screen {
+    display: none;
+    text-align: center;
+    padding: 28px 18px;
+  }
+
+  .welcome-glow {
+    font-size: 24px;
+    font-weight: 900;
+    letter-spacing: 1.8px;
+    background: linear-gradient(90deg, #34d399, #38bdf8, #c084fc, #34d399);
+    background-size: 250% auto;
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: shineGrad 1.6s linear infinite, popScale 0.55s cubic-bezier(0.16, 1, 0.3, 1);
+    text-shadow: 0 0 28px rgba(56, 189, 248, 0.35);
+    margin-bottom: 14px;
+  }
+
+  @keyframes shineGrad {
+    to { background-position: 250% center; }
+  }
+
+  @keyframes popScale {
+    0% { opacity: 0; transform: scale(0.78); }
+    100% { opacity: 1; transform: scale(1); }
+  }
+
+  .welcome-bar-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+    margin: 16px 0 10px 0;
+  }
+
+  .welcome-bar-fill {
+    width: 0%;
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #10b981, #38bdf8, #a855f7);
+    box-shadow: 0 0 14px #38bdf8;
+    animation: fillProgress 1.6s ease-out forwards;
+  }
+
+  @keyframes fillProgress {
+    0% { width: 0%; }
+    100% { width: 100%; }
+  }
+
+  .welcome-sub {
+    font-size: 11px;
+    letter-spacing: 1.2px;
+    color: #34d399;
+    font-weight: 700;
+  }
+
   .shell {
     width: 100%;
     max-width: 820px;
+    display: none;
     animation: fadeIn 0.45s ease-out;
   }
 
@@ -3442,7 +3648,34 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </style>
 </head>
 <body>
-<div class="shell">
+
+<!-- PASSWORD LOCK & WELCOME ANIMATION OVERLAY -->
+<div id="authOverlay" class="auth-overlay">
+  <div id="authBox" class="auth-box">
+    <div id="loginFormWrap">
+      <span class="auth-badge">XNS SECURITY GATE</span>
+      <h2 class="auth-title">AUTHENTICATION REQUIRED</h2>
+      <p class="auth-sub">Enter access password to unlock XNS IG Panel</p>
+      <div class="auth-input-wrap">
+        <input id="panelPassInput" type="password" placeholder="ENTER PASSWORD" autocomplete="off" onkeydown="if(event.key==='Enter') verifyPanelPass()">
+        <button type="button" class="mini-btn" onclick="togglePassMask(this)">SHOW</button>
+      </div>
+      <button type="button" id="btnUnlock" class="auth-btn" onclick="verifyPanelPass()">UNLOCK PANEL</button>
+      <div id="authErr" class="auth-err"></div>
+    </div>
+
+    <div id="welcomeScreen" class="welcome-screen">
+      <div class="welcome-glow">WELCOME TO XNS IG PANEL</div>
+      <div class="welcome-bar-track">
+        <div class="welcome-bar-fill"></div>
+      </div>
+      <div class="welcome-sub">ACCESS GRANTED // INITIALIZING ENGINE...</div>
+    </div>
+  </div>
+</div>
+
+<!-- MAIN PANEL UI (HIDDEN UNTIL PASSWORD VERIFIED) -->
+<div id="mainShell" class="shell">
   <div class="top-pills">
     <div class="pill status-idle" id="pillStatus"><span class="dot"></span><span id="statusText">IDLE</span></div>
     <div class="pill amber" id="pillMode">MODE: NORMAL</div>
@@ -3578,7 +3811,76 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </div>
 
 <script>
+let panelUnlocked = false;
+let pollTimer = null;
 let selectedMode = 'normal';
+
+function togglePassMask(btn) {
+  const inp = document.getElementById('panelPassInput');
+  if (inp.type === 'password') { inp.type = 'text'; btn.textContent = 'HIDE'; }
+  else { inp.type = 'password'; btn.textContent = 'SHOW'; }
+}
+
+async function verifyPanelPass() {
+  const inp = document.getElementById('panelPassInput');
+  const errEl = document.getElementById('authErr');
+  const box = document.getElementById('authBox');
+  const pwd = inp.value.trim();
+
+  if (!pwd) {
+    errEl.textContent = '⚠️ PLEASE ENTER PASSWORD!';
+    box.classList.remove('shake');
+    void box.offsetWidth;
+    box.classList.add('shake');
+    return;
+  }
+
+  try {
+    const res = await fetch('/api/auth', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({password: pwd})
+    });
+    const data = await res.json();
+
+    if (!data.ok) {
+      errEl.textContent = '❌ ACCESS DENIED // WRONG PASSWORD';
+      inp.value = '';
+      inp.focus();
+      box.classList.remove('shake');
+      void box.offsetWidth;
+      box.classList.add('shake');
+      return;
+    }
+
+    // Correct Password -> Show WELCOME TO XNS IG PANEL Animation
+    panelUnlocked = true;
+    errEl.textContent = '';
+    document.getElementById('loginFormWrap').style.display = 'none';
+    document.getElementById('welcomeScreen').style.display = 'block';
+
+    setTimeout(() => {
+      document.getElementById('authOverlay').classList.add('hidden');
+      document.getElementById('mainShell').style.display = 'block';
+      initMainPanel();
+    }, 1750);
+
+  } catch (e) {
+    errEl.textContent = '❌ Connection error: ' + e;
+  }
+}
+
+async function initMainPanel() {
+  try {
+    const res = await fetch('/api/init');
+    const data = await res.json();
+    document.getElementById('msgText').value = data.default_msg || '';
+  } catch (e) {}
+  pollState();
+  if (!pollTimer) {
+    pollTimer = setInterval(pollState, 400);
+  }
+}
 
 function selectMode(mode) {
   selectedMode = mode;
@@ -3646,6 +3948,7 @@ function showBanner(type, msg) {
 }
 
 async function verifySetup() {
+  if (!panelUnlocked) return;
   const sessions = Array.from(document.querySelectorAll('.sess-input')).map(i => i.value.trim()).filter(Boolean);
   const groupUrl = document.getElementById('groupUrl').value.trim();
   const totalAgents = parseInt(document.getElementById('totalAgents').value || '10', 10);
@@ -3685,6 +3988,7 @@ async function verifySetup() {
 }
 
 async function lockGroupName(enable) {
+  if (!panelUnlocked) return;
   const newName = document.getElementById('groupNewName').value.trim();
   const res = await fetch('/api/lock_name', {
     method: 'POST',
@@ -3701,6 +4005,7 @@ async function lockGroupName(enable) {
 }
 
 async function startLoop() {
+  if (!panelUnlocked) return;
   const msg = document.getElementById('msgText').value;
   const delayMs = parseInt(document.getElementById('delayMs').value || '500', 10);
   const newGroupName = document.getElementById('groupNewName').value.trim();
@@ -3727,17 +4032,20 @@ async function startLoop() {
 }
 
 async function stopLoop() {
+  if (!panelUnlocked) return;
   await fetch('/api/stop', {method: 'POST'});
   showBanner('err', 'Execution halted.');
   pollState();
 }
 
 async function clearLogs() {
+  if (!panelUnlocked) return;
   await fetch('/api/clear_logs', {method: 'POST'});
   document.getElementById('logBox').innerHTML = 'Logs cleared.';
 }
 
 async function pollState() {
+  if (!panelUnlocked) return;
   try {
     const res = await fetch('/api/state');
     const s = await res.json();
@@ -3817,14 +4125,10 @@ async function pollState() {
   } catch (e) {}
 }
 
-window.addEventListener('DOMContentLoaded', async () => {
+window.addEventListener('DOMContentLoaded', () => {
   addSessionRow();
-  try {
-    const res = await fetch('/api/init');
-    const data = await res.json();
-    document.getElementById('msgText').value = data.default_msg || '';
-  } catch (e) {}
-  setInterval(pollState, 400);
+  const inp = document.getElementById('panelPassInput');
+  if (inp) inp.focus();
 });
 </script>
 </body>
@@ -3868,7 +4172,13 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             data = {}
 
-        if self.path == '/api/verify':
+        if self.path == '/api/auth':
+            submitted = str(data.get('password', '')).strip()
+            if submitted == PANEL_PASSWORD:
+                self._send_json({'ok': True})
+            else:
+                self._send_json({'ok': False, 'error': 'Invalid password'}, status=401)
+        elif self.path == '/api/verify':
             res = ENGINE.verify_setup(
                 data.get('total_agents', 10),
                 data.get('sessions', []),
@@ -3902,7 +4212,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    url = f'http://{HOST}:{PORT}/'
+    display_host = '127.0.0.1' if HOST == '0.0.0.0' else HOST
+    url = f'http://{display_host}:{PORT}/'
     print(f'===== XNS V2 IG WEB DASHBOARD RUNNING AT {url} =====', flush=True)
     print('Browser window opening automatically... (Press Ctrl+C to close server)', flush=True)
     threading.Timer(0.5, lambda: webbrowser.open(url)).start()
