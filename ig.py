@@ -118,7 +118,6 @@ class Engine:
                         resp.read(256)
                 except Exception:
                     pass
-            # Ping every 4 minutes (Render sleeps after 15 mins of inactivity)
             time.sleep(240)
 
     def _fetch_avatar_data_uri(self, pic_url):
@@ -1456,11 +1455,8 @@ class Engine:
 
     def _send_ig_voice_mp4(self, cl, target_tid, mp4_path, duration_ms):
         tid_str = str(target_tid)
-        if hasattr(cl, 'direct_send_voice'):
-            return cl.direct_send_voice(mp4_path, thread_ids=[int(tid_str) if tid_str.isdigit() else tid_str])
-
         upload_id = str(int(time.time() * 1000)) + str(random.randint(100, 999))
-        video_data = mp4_path.read_bytes()
+        video_data = Path(mp4_path).read_bytes()
         file_len = len(video_data)
 
         rupload_params = {
@@ -1468,7 +1464,7 @@ class Engine:
             'media_type': '2',
             'xsharing_user_ids': '[]',
             'upload_id': upload_id,
-            'upload_media_duration_ms': str(int(duration_ms)),
+            'upload_media_duration_ms': str(max(1500, int(duration_ms))),
             'is_direct_voice': '1',
         }
 
@@ -1488,12 +1484,12 @@ class Engine:
             f'https://i.instagram.com/rupload_igvideo/{upload_name}',
             data=video_data,
             headers=headers,
-            timeout=45,
+            timeout=60,
         )
         resp.raise_for_status()
 
         client_ctx = str(uuid.uuid4())
-        waveform = json.dumps([round(random.uniform(0.15, 0.95), 2) for _ in range(20)])
+        waveform = json.dumps([round(random.uniform(0.18, 0.92), 2) for _ in range(25)])
         payload = {
             'action': 'send_item',
             'thread_ids': f'[{tid_str}]',
@@ -1629,74 +1625,27 @@ class Engine:
                 pass
 
     def _fetch_and_send_song(self, query_text, requester_user, reply_to_msg=None):
-        """Fetches Audio from XNS YOUTUBE API v4.0 (/audio + /stream?id=&type=audio) with X-API-Key, plus warm Render JioSaavn fallback."""
+        """Fast JioSaavn Primary (warmed via background ping) + XNS API v4 /audio Fallback (Zero Hang)."""
         uid_tag = uuid.uuid4().hex[:6]
         raw_song = BASE_DIR / f'xns_song_raw_{uid_tag}.media'
         song_mp4 = BASE_DIR / f'xns_song_ig_{uid_tag}.mp4'
 
         title = query_text
-        singers = 'YouTube Audio'
-        album = 'XNS API v4'
+        singers = 'Unknown Artist'
+        album = ''
         year = ''
         dur_sec = 180
         downloaded_ok = False
 
         try:
-            # 1. Primary: XNS YOUTUBE API v4.0 (/audio + /stream?id=&type=audio)
+            # 1. PRIMARY: JioSaavn API (Direct fast CDN link, kept warm by background thread)
             try:
-                self.add_log('INFO', f'[SONG] Searching XNS API v4 /audio for: "{query_text}" (by @{requester_user})')
-                yt_audio_api = f'{XYT_API_BASE}/audio?query={urllib.parse.quote(query_text)}'
-                adata = self._xyt_api_get_json(yt_audio_api, retries=2, timeout=75)
-
-                if adata.get('ok'):
-                    title = adata.get('title') or query_text
-                    singers = adata.get('channel') or adata.get('uploader') or 'YouTube'
-                    dur_sec = int(adata.get('duration') or 180)
-                    vid_id = str(adata.get('video_id') or adata.get('id') or '').strip()
-
-                    a_candidates = []
-                    if vid_id:
-                        a_candidates.append(f'{XYT_API_BASE}/stream?id={urllib.parse.quote(vid_id)}&type=audio')
-                    if adata.get('stream_url'):
-                        su = str(adata['stream_url']).strip()
-                        if su.startswith('/'):
-                            su = f'{XYT_API_BASE}{su}'
-                        if 'type=' not in su and '/stream' in su:
-                            su += ('&type=audio' if '?' in su else '?type=audio')
-                        if su not in a_candidates:
-                            a_candidates.append(su)
-                    if adata.get('url'):
-                        du = str(adata['url']).strip()
-                        if du not in a_candidates:
-                            a_candidates.append(du)
-
-                    for au in a_candidates:
-                        try:
-                            self.add_log('INFO', f'[SONG] Fetching audio stream for "{title}"...')
-                            self._xyt_stream_to_file(au, raw_song, timeout=120)
-                            if raw_song.exists() and raw_song.stat().st_size > 5000:
-                                downloaded_ok = True
-                                break
-                        except Exception as stream_e:
-                            self.add_log('WARN', f'[SONG] Stream retry: {stream_e}')
-                            if raw_song.exists():
-                                try:
-                                    raw_song.unlink()
-                                except Exception:
-                                    pass
-                else:
-                    self.add_log('WARN', f'[SONG] XNS v4 /audio returned ok=false: {adata.get("error")}')
-            except Exception as xyt_a_err:
-                self.add_log('WARN', f'[SONG] XNS v4 /audio failed ({xyt_a_err}), trying JioSaavn fallback...')
-
-            # 2. Fallback: Warm Render JioSaavn API
-            if not downloaded_ok:
                 encoded_q = urllib.parse.quote(query_text)
                 api_url = f'{SAAVN_API_BASE}/result/?query={encoded_q}'
-                self.add_log('INFO', f'[SONG] Searching JioSaavn API for: "{query_text}"...')
+                self.add_log('INFO', f'[SONG] Searching JioSaavn for: "{query_text}" (by @{requester_user})')
 
                 req = urllib.request.Request(api_url, headers={'User-Agent': 'Mozilla/5.0'})
-                with urllib.request.urlopen(req, timeout=30, context=SSL_CTX) as resp:
+                with urllib.request.urlopen(req, timeout=20, context=SSL_CTX) as resp:
                     raw_json = resp.read().decode('utf-8', errors='replace')
                     data = json.loads(raw_json)
 
@@ -1704,40 +1653,76 @@ class Engine:
                 if isinstance(data, list) and data:
                     song_obj = data[0]
                 elif isinstance(data, dict):
-                    if data.get('url') or data.get('media_url'):
+                    if data.get('url') or data.get('media_url') or data.get('download_url'):
                         song_obj = data
                     elif isinstance(data.get('results'), list) and data['results']:
                         song_obj = data['results'][0]
                     elif isinstance(data.get('songs'), list) and data['songs']:
                         song_obj = data['songs'][0]
 
-                if not song_obj:
-                    raise RuntimeError(f'No song found on XNS API or JioSaavn for "{query_text}"')
+                if song_obj:
+                    title = song_obj.get('title') or song_obj.get('song') or query_text
+                    singers = song_obj.get('singers') or song_obj.get('primary_artists') or 'Unknown Artist'
+                    album = song_obj.get('album') or ''
+                    year = song_obj.get('year') or ''
+                    dur_sec = int(song_obj.get('duration') or 180)
+                    dl_url = song_obj.get('url') or song_obj.get('media_url') or song_obj.get('download_url')
 
-                title = song_obj.get('title') or song_obj.get('song') or query_text
-                singers = song_obj.get('singers') or song_obj.get('primary_artists') or 'Unknown Artist'
-                album = song_obj.get('album') or ''
-                year = song_obj.get('year') or ''
-                dur_sec = int(song_obj.get('duration') or 180)
-                dl_url = song_obj.get('url') or song_obj.get('media_url') or song_obj.get('download_url')
+                    if isinstance(dl_url, list) and dl_url:
+                        last_item = dl_url[-1]
+                        dl_url = last_item.get('link') or last_item.get('url') if isinstance(last_item, dict) else str(last_item)
 
-                if isinstance(dl_url, list) and dl_url:
-                    last_item = dl_url[-1]
-                    dl_url = last_item.get('link') or last_item.get('url') if isinstance(last_item, dict) else str(last_item)
+                    if dl_url:
+                        dl_url = str(dl_url).strip()
+                        self.add_log('INFO', f'[SONG] Downloading "{title}" from CDN...')
+                        dl_req = urllib.request.Request(dl_url, headers={'User-Agent': 'Mozilla/5.0'})
+                        with urllib.request.urlopen(dl_req, timeout=30, context=SSL_CTX) as dresp:
+                            raw_song.write_bytes(dresp.read())
+                        if raw_song.exists() and raw_song.stat().st_size > 5000:
+                            downloaded_ok = True
+            except Exception as saavn_err:
+                self.add_log('WARN', f'[SONG] JioSaavn skipped ({saavn_err}), trying XNS API v4...')
 
-                if not dl_url:
-                    raise RuntimeError(f'Download URL missing in API response for "{title}"')
+            # 2. FALLBACK: XNS YOUTUBE API v4.0 (/audio + /stream?id=&type=audio with strict 25s timeout)
+            if not downloaded_ok:
+                self.add_log('INFO', f'[SONG] Searching XNS API v4 /audio for: "{query_text}"...')
+                yt_audio_api = f'{XYT_API_BASE}/audio?query={urllib.parse.quote(query_text)}'
+                adata = self._xyt_api_get_json(yt_audio_api, retries=1, timeout=30)
 
-                dl_url = str(dl_url).strip()
-                self.add_log('INFO', f'[SONG] Downloading "{title}" - {singers}...')
-                dl_req = urllib.request.Request(dl_url, headers={'User-Agent': 'Mozilla/5.0'})
-                with urllib.request.urlopen(dl_req, timeout=50, context=SSL_CTX) as dresp:
-                    raw_song.write_bytes(dresp.read())
+                if not adata.get('ok'):
+                    raise RuntimeError(adata.get('error') or f'No song found for "{query_text}"')
 
-            if not raw_song.exists() or raw_song.stat().st_size < 5000:
-                raise RuntimeError('Downloaded audio file empty ya invalid hai.')
+                title = adata.get('title') or query_text
+                singers = adata.get('channel') or adata.get('uploader') or 'YouTube'
+                album = 'YouTube Audio'
+                dur_sec = int(adata.get('duration') or 180)
+                vid_id = str(adata.get('video_id') or adata.get('id') or '').strip()
 
-            self.add_log('INFO', f'[SONG] Encoding "{title}" to IG Voice Note...')
+                a_candidates = []
+                if vid_id:
+                    a_candidates.append(f'{XYT_API_BASE}/stream?id={urllib.parse.quote(vid_id)}&type=audio')
+                if adata.get('url'):
+                    a_candidates.append(str(adata['url']).strip())
+
+                for au in a_candidates:
+                    try:
+                        self.add_log('INFO', f'[SONG] Streaming "{title}" (max 25s)...')
+                        self._xyt_stream_to_file(au, raw_song, timeout=25)
+                        if raw_song.exists() and raw_song.stat().st_size > 5000:
+                            downloaded_ok = True
+                            break
+                    except Exception as st_e:
+                        self.add_log('WARN', f'[SONG] Stream attempt failed: {st_e}')
+                        if raw_song.exists():
+                            try:
+                                raw_song.unlink()
+                            except Exception:
+                                pass
+
+            if not downloaded_ok or not raw_song.exists() or raw_song.stat().st_size < 5000:
+                raise RuntimeError(f'Audio download failed for "{query_text}"')
+
+            self.add_log('INFO', f'[SONG] Encoding "{title}" -> IG Voice Note...')
             self._convert_audio_to_ig_mp4(raw_song, song_mp4)
 
             responders = self._get_responder_accounts()
@@ -1771,7 +1756,8 @@ class Engine:
                     with self.lock:
                         sender['failed'] += 1
                         self.failed_count += 1
-                    self.add_log('ERROR', f'[SONG] @{uname}: {se}')
+                    self.add_log('ERROR', f'[SONG] Upload fail @{uname}: {se}')
+                    self._reply_by_mode(tid, f'❌ Voice Note Upload Error: {se}', reply_to_msg, cl)
         finally:
             for tmp_a in (raw_song, song_mp4):
                 if tmp_a.exists():
