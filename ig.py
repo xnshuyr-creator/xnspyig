@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import random
@@ -66,19 +67,17 @@ class Engine:
         # XNS V2 IG Userbot State
         self.admin_username = ''
         self.admin_pk = ''
-        self.coadmins = {}            # pk_str -> username
-        self.user_cache = {}          # pk_str -> username
-        self.bot_mode = 'eco'         # 'eco' | 'rage'
-        self.rotate_mode = False      # Round-robin turn rotation in !eco mode
+        self.coadmins = {}
+        self.user_cache = {}
+        self.bot_mode = 'eco'
+        self.rotate_mode = False
         self.rotate_cursor = 0
-        self.cached_gcs = []          # List of {'id': str, 'title': str}
-        self.last_help_msg = None     # {'item_id': str, 'client_context': str, 'tid': str}
-        self.auto_replies = {}        # trigger_lower -> response_text
-        self.profile_backups = {}     # bot_pk -> {'full_name': str, 'biography': str, 'dp_path': Path | None}
+        self.cached_gcs = []
+        self.last_help_msg = None
+        self.auto_replies = {}
+        self.profile_backups = {}
 
-        # Overclocked 64-worker pool for zero-delay execution
         self.cmd_pool = ThreadPoolExecutor(max_workers=64)
-
         self.logs = []
         self.worker_thread = None
 
@@ -89,7 +88,7 @@ class Engine:
         ts = time.strftime('%H:%M:%S')
         with self.lock:
             self.logs.insert(0, {'time': ts, 'level': level, 'text': text})
-            if len(self.logs) > 160:
+            if len(self.logs) > 200:
                 self.logs.pop()
 
     def clear_logs(self):
@@ -97,10 +96,181 @@ class Engine:
             self.logs.clear()
         return {'ok': True}
 
-    def _get_responder_accounts(self):
-        """Returns responder bot(s) based on !eco / !rage and !rotate settings."""
+    def _fetch_avatar_data_uri(self, pic_url):
+        if not pic_url:
+            return ''
+        try:
+            req = urllib.request.Request(str(pic_url), headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=12, context=SSL_CTX) as resp:
+                raw = resp.read()
+                if len(raw) > 100:
+                    b64 = base64.b64encode(raw).decode('ascii')
+                    return f'data:image/jpeg;base64,{b64}'
+        except Exception:
+            pass
+        return ''
+
+    def _sync_single_account_meta(self, acc):
+        """Fetches live bio, followers, following, posts, privacy, and HD avatar for an account card."""
+        cl = acc['cl']
+        pk_str = acc['pk']
+        try:
+            res = cl.private_request(f'users/{pk_str}/info/')
+            u = res.get('user') or {}
+            bio = (u.get('biography') or '').strip()
+            followers = int(u.get('follower_count') or 0)
+            following = int(u.get('following_count') or 0)
+            posts = int(u.get('media_count') or 0)
+            is_priv = bool(u.get('is_private', False))
+            full_name = (u.get('full_name') or acc['username']).strip()
+            pic_url = (
+                (u.get('hd_profile_pic_url_info') or {}).get('url')
+                or ((u.get('hd_profile_pic_versions') or [{}])[-1]).get('url')
+                or u.get('profile_pic_url')
+                or ''
+            )
+            avatar_uri = self._fetch_avatar_data_uri(pic_url)
+            with self.lock:
+                acc['bio'] = bio
+                acc['followers'] = followers
+                acc['following'] = following
+                acc['posts'] = posts
+                acc['is_private'] = is_priv
+                acc['full_name'] = full_name
+                if avatar_uri:
+                    acc['avatar'] = avatar_uri
+            return True
+        except Exception:
+            try:
+                info = cl.account_info()
+                avatar_uri = self._fetch_avatar_data_uri(str(getattr(info, 'profile_pic_url', '') or ''))
+                with self.lock:
+                    acc['bio'] = (getattr(info, 'biography', '') or '').strip()
+                    acc['is_private'] = bool(getattr(info, 'is_private', False))
+                    if avatar_uri:
+                        acc['avatar'] = avatar_uri
+                return True
+            except Exception:
+                return False
+
+    def sync_account_action(self, index):
         with self.lock:
-            accs = list(self.accounts)
+            if index < 0 or index >= len(self.accounts):
+                return {'ok': False, 'error': 'Account not found'}
+            acc = self.accounts[index]
+        ok = self._sync_single_account_meta(acc)
+        if ok:
+            self.add_log('SUCCESS', f'[SYNC] Refreshed profile & bio for @{acc["username"]}')
+            return {'ok': True}
+        return {'ok': False, 'error': f'Failed to sync @{acc["username"]}'}
+
+    def remove_account_action(self, index):
+        with self.lock:
+            if index < 0 or index >= len(self.accounts):
+                return {'ok': False, 'error': 'Account not found'}
+            removed = self.accounts.pop(index)
+            # Re-balance workers across remaining accounts
+            workers = []
+            if self.accounts:
+                q, r = divmod(self.total_agents, len(self.accounts))
+                for i, a in enumerate(self.accounts):
+                    assigned = q + int(i < r)
+                    a['agents'] = assigned
+                    for a_num in range(1, assigned + 1):
+                        workers.append((i, a_num))
+            self.agent_workers = workers
+        self.add_log('WARN', f'[ACC] Removed @{removed["username"]} from panel')
+        return {'ok': True}
+
+    def scan_gcs_for_account(self, index):
+        with self.lock:
+            if index < 0 or index >= len(self.accounts):
+                return {'ok': False, 'error': 'Account not found'}
+            acc = self.accounts[index]
+        gcs = self._fetch_all_group_chats(acc['cl'])
+        self.add_log('INFO', f'[SCAN GCs] @{acc["username"]} found {len(gcs)} Group Chats')
+        return {'ok': True, 'gcs': gcs, 'username': acc['username']}
+
+    def select_gc_from_ui(self, new_tid, new_title):
+        new_tid = str(new_tid).strip()
+        new_title = (new_title or f'Group {new_tid}').strip()
+        with self.lock:
+            if not self.accounts:
+                return {'ok': False, 'error': 'No verified accounts.'}
+            cl = self.accounts[0]['cl']
+            self.thread_id = new_tid
+            self.thread_title = new_title
+            self.seen_chat_msg_ids = set()
+            self.reply_targets = []
+        try:
+            items = self._fast_fetch_items(cl, new_tid, limit=10)
+            with self.lock:
+                self.seen_chat_msg_ids = {it['id'] for it in items}
+                self.reply_targets = items
+        except Exception:
+            pass
+        self.add_log('SUCCESS', f'[TARGET GC] Switched active GC to "{new_title}" ({new_tid})')
+        return {'ok': True}
+
+    def test_dm_account(self, index):
+        with self.lock:
+            if index < 0 or index >= len(self.accounts):
+                return {'ok': False, 'error': 'Account not found'}
+            if not self.thread_id:
+                return {'ok': False, 'error': 'Pehle Target Group verify ya select karo!'}
+            acc = self.accounts[index]
+            tid = self.thread_id
+        try:
+            self._send_direct_raw(acc['cl'], tid, f'⚡ XNS TEST DM // @{acc["username"]}')
+            with self.lock:
+                acc['sent'] += 1
+                self.sent_count += 1
+            self.add_log('SENT', f'[TEST DM] Sent test message via @{acc["username"]}')
+            return {'ok': True}
+        except Exception as e:
+            with self.lock:
+                acc['failed'] += 1
+                self.failed_count += 1
+            self.add_log('ERROR', f'[TEST DM] @{acc["username"]}: {e}')
+            return {'ok': False, 'error': str(e)}
+
+    def test_nc_account(self, index):
+        with self.lock:
+            if index < 0 or index >= len(self.accounts):
+                return {'ok': False, 'error': 'Account not found'}
+            if not self.thread_id:
+                return {'ok': False, 'error': 'Pehle Target Group verify ya select karo!'}
+            acc = self.accounts[index]
+            tid = self.thread_id
+            title_to_set = self.locked_name or self.thread_title or f'XNS GC {random.randint(10, 99)}'
+        ok, err = self._apply_group_title(acc['cl'], tid, title_to_set)
+        if ok:
+            with self.lock:
+                acc['nc_done'] += 1
+                self.nc_reverts += 1
+                self.thread_title = title_to_set
+            self.add_log('SUCCESS', f'[TEST NC] Updated GC title via @{acc["username"]} -> "{title_to_set}"')
+            return {'ok': True}
+        else:
+            with self.lock:
+                acc['nc_fail'] += 1
+            self.add_log('ERROR', f'[TEST NC] @{acc["username"]}: {err}')
+            return {'ok': False, 'error': err}
+
+    def stop_single_account(self, index):
+        with self.lock:
+            if index < 0 or index >= len(self.accounts):
+                return {'ok': False, 'error': 'Account not found'}
+            acc = self.accounts[index]
+            acc['paused'] = not acc.get('paused', False)
+            state_lbl = 'PAUSED' if acc['paused'] else 'READY'
+            acc['status'] = state_lbl
+        self.add_log('WARN', f'[ACC] @{acc["username"]} -> {state_lbl}')
+        return {'ok': True, 'paused': acc['paused']}
+
+    def _get_responder_accounts(self):
+        with self.lock:
+            accs = [a for a in self.accounts if not a.get('paused', False)]
             bmode = self.bot_mode
             rot = self.rotate_mode
             if not accs:
@@ -114,7 +284,6 @@ class Engine:
             return [accs[0]]
 
     def _find_bot_account(self, identifier):
-        """Finds a connected bot account by @username or 1-based index."""
         clean = str(identifier).strip().lstrip('@').lower()
         with self.lock:
             accs = list(self.accounts)
@@ -130,9 +299,7 @@ class Engine:
         return None, -1
 
     def _private_lookup_user(self, cl, username):
-        """Resolves any Instagram username using authenticated private APIs."""
         clean_u = username.strip().lstrip('@').lower()
-
         try:
             res = cl.private_request('users/search/', params={'q': clean_u, 'count': '10'})
             for u in res.get('users', []):
@@ -174,7 +341,6 @@ class Engine:
         return pk_str, user_dict
 
     def _backup_bot_profile(self, acc):
-        """Saves original name, bio, and profile pic of a bot account once before cloning."""
         b_pk = acc['pk']
         with self.lock:
             if b_pk in self.profile_backups:
@@ -211,7 +377,6 @@ class Engine:
                 }
 
     def _apply_profile_to_bot(self, acc, new_name, new_bio, dp_file_path):
-        """Applies display name, bio, and profile picture onto a bot account."""
         cl = acc['cl']
         try:
             cl.account_edit(full_name=new_name, biography=new_bio)
@@ -259,7 +424,6 @@ class Engine:
                     pass
 
     def _clone_user_onto_bots(self, target_username, all_bots=False):
-        """Clones target user's name, bio, and HD DP onto Main Bot or All Bots."""
         with self.lock:
             accs = list(self.accounts)
         if not accs:
@@ -292,6 +456,7 @@ class Engine:
             def _do_one(bot_acc):
                 self._backup_bot_profile(bot_acc)
                 self._apply_profile_to_bot(bot_acc, t_name, t_bio, clone_dp if has_dp else None)
+                self._sync_single_account_meta(bot_acc)
 
             futs = [self.cmd_pool.submit(_do_one, b) for b in targets]
             for f in futs:
@@ -305,7 +470,6 @@ class Engine:
                     pass
 
     def _reset_bots_profile(self, specific_bot_ident='', all_bots=False):
-        """Restores original profile name, bio, and DP from backup."""
         with self.lock:
             accs = list(self.accounts)
         if not accs:
@@ -325,6 +489,7 @@ class Engine:
                 bk = self.profile_backups.get(b['pk'])
             if bk:
                 self._apply_profile_to_bot(b, bk['full_name'], bk['biography'], bk['dp_path'])
+                self._sync_single_account_meta(b)
                 restored.append(f"@{b['username']}")
         if not restored:
             return False, 'Koi backup profile nahi mila (pehle !clone use karo).'
@@ -437,7 +602,6 @@ class Engine:
         )
 
     def _send_direct_raw(self, cl, target_tid, text, reply_to_obj=None):
-        """Sends text via private_request for instant delivery and exact item_id tracking."""
         tid_str = str(target_tid)
         req_ctx = str(uuid.uuid4())
         payload = {
@@ -646,7 +810,6 @@ class Engine:
         return '~2026'
 
     def _prepare_ig_video_mp4(self, raw_mp4, out_mp4, duration_sec=0, target_mb=MAX_IG_VIDEO_MB):
-        """Optimizes & auto-compresses any downloaded MP4 so Instagram DM accepts it cleanly."""
         ffmpeg_bin = self._find_ffmpeg()
         if not ffmpeg_bin:
             return raw_mp4
@@ -707,7 +870,6 @@ class Engine:
         return headers
 
     def _xyt_api_get_json(self, url, retries=2, timeout=75):
-        """Calls XNS YOUTUBE API v4.0 with X-API-Key header and automatic retry."""
         last_err = None
         for attempt in range(retries + 1):
             try:
@@ -746,7 +908,6 @@ class Engine:
                 out_f.write(chunk)
 
     def _download_and_send_xyt(self, query_text, requester_user, cmd_msg_obj=None):
-        """Fetches YouTube video from XNS YOUTUBE API v4.0 (/video + /stream?id=&type=video) with X-API-Key."""
         responders = self._get_responder_accounts()
         with self.lock:
             tid = self.thread_id
@@ -1051,7 +1212,8 @@ class Engine:
                 return {'ok': False, 'error': 'Pehle "1. PROBE & VERIFY" dabakar IDs aur Group verify karo.'}
             if enable and not clean_name:
                 return {'ok': False, 'error': 'Please enter group new name!'}
-            cl = self.accounts[0]['cl']
+            acc0 = self.accounts[0]
+            cl = acc0['cl']
             tid = self.thread_id
 
         if not enable:
@@ -1062,6 +1224,8 @@ class Engine:
 
         ok, err = self._apply_group_title(cl, tid, clean_name)
         if not ok:
+            with self.lock:
+                acc0['nc_fail'] += 1
             self.add_log('ERROR', f'Group name change failed: {err}')
             return {'ok': False, 'error': f'Group name set nahi ho paya: {err}'}
 
@@ -1069,6 +1233,7 @@ class Engine:
             self.locked_name = clean_name
             self.name_lock_active = True
             self.thread_title = clean_name
+            acc0['nc_done'] += 1
 
         self.add_log('SUCCESS', f'[NC GUARD] Group name set & locked to: "{clean_name}"')
         return {'ok': True}
@@ -1081,7 +1246,7 @@ class Engine:
                 active = self.name_lock_active
                 target_name = self.locked_name
                 tid = self.thread_id
-                accs = list(self.accounts)
+                accs = [a for a in self.accounts if not a.get('paused', False)]
 
             if not active or not target_name or not tid or not accs:
                 continue
@@ -1103,11 +1268,14 @@ class Engine:
                         with self.lock:
                             self.thread_title = target_name
                             self.nc_reverts += 1
+                            checker['nc_done'] += 1
                         self.add_log(
                             'WARN',
                             f'[NC GUARD] "{current_title}" detected -> Reverted back to "{target_name}" via @{uname}'
                         )
                     else:
+                        with self.lock:
+                            checker['nc_fail'] += 1
                         self.add_log('ERROR', f'[NC GUARD] Revert failed via @{uname}: {err}')
             except STOP_EXCEPTIONS as e:
                 self.add_log('ERROR', f'[NC GUARD] Rate limit on @{uname}: {type(e).__name__}')
@@ -1320,7 +1488,6 @@ class Engine:
         return self._send_direct_raw(cl, target_tid, text, reply_to_obj=cmd_msg_obj)
 
     def _reply_by_mode(self, target_tid, text, cmd_msg_obj, fallback_cl=None):
-        """Sends reply from active responder(s) based on !eco / !rage / !rotate."""
         responders = self._get_responder_accounts()
         if not responders and fallback_cl is not None:
             return self._quote_reply_cmd(fallback_cl, target_tid, text, cmd_msg_obj)
@@ -1392,7 +1559,7 @@ class Engine:
 
     def _react_all_accounts(self, tid, item_id, emoji):
         with self.lock:
-            accs = list(self.accounts)
+            accs = [a for a in self.accounts if not a.get('paused', False)]
         ok_c = 0
         for acc in accs:
             try:
@@ -1438,7 +1605,6 @@ class Engine:
                 pass
 
     def _fetch_and_send_song(self, query_text, requester_user, reply_to_msg=None):
-        """Fetches Audio primarily from XNS YOUTUBE API v4.0 (/audio) with X-API-Key, falling back to JioSaavn."""
         uid_tag = uuid.uuid4().hex[:6]
         raw_song = BASE_DIR / f'xns_song_dl_{uid_tag}.mp3'
         song_mp4 = BASE_DIR / f'xns_song_ig_{uid_tag}.mp4'
@@ -1611,17 +1777,30 @@ class Engine:
                     continue
                 seen_pks.add(info.pk)
                 self.user_cache[str(info.pk)] = info.username
-                verified.append({
+                acc_obj = {
                     'cl': cl,
                     'username': info.username,
+                    'full_name': getattr(info, 'full_name', info.username),
                     'pk': str(info.pk),
                     'mask': mask,
                     'agents': 0,
                     'sent': 0,
                     'failed': 0,
-                    'status': 'VERIFIED',
-                })
-                self.add_log('SUCCESS', f'Verified @{info.username} ({mask})')
+                    'nc_done': 0,
+                    'nc_fail': 0,
+                    'bio': '',
+                    'followers': 0,
+                    'following': 0,
+                    'posts': 0,
+                    'is_private': bool(getattr(info, 'is_private', False)),
+                    'avatar': '',
+                    'paused': False,
+                    'joined_ts': time.time(),
+                    'status': 'READY',
+                }
+                self._sync_single_account_meta(acc_obj)
+                verified.append(acc_obj)
+                self.add_log('SUCCESS', f'Verified @{info.username} (UID: {info.pk})')
             except STOP_EXCEPTIONS as e:
                 self.add_log('ERROR', f'Account #{idx} ({mask}) blocked: {type(e).__name__}')
             except Exception as e:
@@ -1671,7 +1850,6 @@ class Engine:
                             'raw_msg': m,
                         })
             except Exception:
-                # Fallback: Web URL thread ID par 403 aaye toh inbox se group match karo
                 inbox_res = inspector_cl.private_request('direct_v2/inbox/', params={'limit': '30', 'thread_message_limit': '10'})
                 matched_th = None
                 for th in inbox_res.get('inbox', {}).get('threads', []):
@@ -1751,7 +1929,7 @@ class Engine:
             if self.running:
                 return {'ok': False, 'error': 'Loop pehle se chal raha hai.'}
             if not self.accounts or not self.thread_id:
-                return {'ok': False, 'error': 'Pehle "1. PROBE & VERIFY" dabakar IDs aur Group verify karo.'}
+                return {'ok': False, 'error': 'Pehle "PROBE & VERIFY" dabakar IDs aur Group verify karo.'}
             if selected_mode not in ('song', 'userbot') and not msg.strip():
                 return {'ok': False, 'error': 'Message khali nahi ho sakta.'}
             if selected_mode == 'userbot' and not self.admin_pk:
@@ -1826,7 +2004,7 @@ class Engine:
             self.running = False
             self.auto_react_emoji = ''
         if was_running:
-            self.add_log('WARN', 'Stopped by user.')
+            self.add_log('WARN', 'Stopped all active waves by user.')
         return {'ok': True}
 
     def _run_counted_slide(self, slide_text, count):
@@ -2002,7 +2180,6 @@ class Engine:
 
         self.add_log('INFO', f'[CMD] @{sender_name}: {raw_text}')
 
-        # 1. !co @user (Main Admin only)
         if lower_cmd.startswith('!co '):
             if sender_pk != adm_pk:
                 self._reply_by_mode(tid, '❌ Only Main Admin can add Co-Admins.', m_item, cl)
@@ -2021,7 +2198,6 @@ class Engine:
             except Exception as e:
                 self._reply_by_mode(tid, f'❌ Could not find @{target_u}: {type(e).__name__}', m_item, cl)
 
-        # 2. !deco @user (Main Admin only)
         elif lower_cmd.startswith('!deco '):
             if sender_pk != adm_pk:
                 self._reply_by_mode(tid, '❌ Only Main Admin can remove Co-Admins.', m_item, cl)
@@ -2043,7 +2219,6 @@ class Engine:
             else:
                 self._reply_by_mode(tid, f'⚠️ @{target_u} is not in Co-Admin list.', m_item, cl)
 
-        # 3. !gcs
         elif lower_cmd == '!gcs':
             gcs = self._fetch_all_group_chats(cl)
             if not gcs:
@@ -2056,7 +2231,6 @@ class Engine:
             lines.append("\nUse !active <num> to switch GC")
             self._reply_by_mode(tid, '\n'.join(lines), m_item, cl)
 
-        # 4. !active <gc num>
         elif lower_cmd.startswith('!active '):
             num_raw = raw_text[8:].strip()
             if not num_raw.isdigit():
@@ -2101,7 +2275,6 @@ class Engine:
             except Exception:
                 pass
 
-        # 5. !ses <session_id>
         elif lower_cmd.startswith('!ses '):
             if sender_pk != adm_pk:
                 self._reply_by_mode(tid, '❌ Only Main Admin can add new bot sessions.', m_item, cl)
@@ -2122,19 +2295,32 @@ class Engine:
                         self._reply_by_mode(tid, f'⚠️ @{info.username} pehle se active hai!', m_item, cl)
                         return
                     self.user_cache[new_pk] = info.username
-                    self.accounts.append({
+                    acc_obj = {
                         'cl': new_cl,
                         'username': info.username,
+                        'full_name': getattr(info, 'full_name', info.username),
                         'pk': new_pk,
                         'mask': mask,
                         'agents': 1,
                         'sent': 0,
                         'failed': 0,
-                        'status': 'VERIFIED',
-                    })
+                        'nc_done': 0,
+                        'nc_fail': 0,
+                        'bio': '',
+                        'followers': 0,
+                        'following': 0,
+                        'posts': 0,
+                        'is_private': bool(getattr(info, 'is_private', False)),
+                        'avatar': '',
+                        'paused': False,
+                        'joined_ts': time.time(),
+                        'status': 'READY',
+                    }
+                    self.accounts.append(acc_obj)
                     total_bots = len(self.accounts)
                     cur_bmode = self.bot_mode
 
+                self._sync_single_account_meta(acc_obj)
                 self.add_log('SUCCESS', f'[XNS V2 IG] Live Session Added: @{info.username} (Total Bots: {total_bots})')
                 self._reply_by_mode(
                     tid,
@@ -2145,7 +2331,6 @@ class Engine:
             except Exception as e:
                 self._reply_by_mode(tid, f'❌ Session Login Failed: {type(e).__name__}', m_item, cl)
 
-        # 6. !showbots
         elif lower_cmd == '!showbots':
             with self.lock:
                 accs = list(self.accounts)
@@ -2158,7 +2343,6 @@ class Engine:
                 lines.append(f"{idx}. @{a['username']}{role_tag}")
             self._reply_by_mode(tid, '\n'.join(lines), m_item, cl)
 
-        # 7. !delbot @user
         elif lower_cmd.startswith('!delbot'):
             if sender_pk != adm_pk:
                 self._reply_by_mode(tid, '❌ Only Main Admin can remove bot sessions.', m_item, cl)
@@ -2186,7 +2370,6 @@ class Engine:
                 cl
             )
 
-        # 8. !mainbot @user
         elif lower_cmd.startswith('!mainbot'):
             if sender_pk != adm_pk:
                 self._reply_by_mode(tid, '❌ Only Main Admin can switch Main Bot.', m_item, cl)
@@ -2210,7 +2393,6 @@ class Engine:
                 cl
             )
 
-        # 9. !botstat
         elif lower_cmd == '!botstat':
             with self.lock:
                 accs = list(self.accounts)
@@ -2219,20 +2401,11 @@ class Engine:
             lines = [f"📊 XNS V2 IG — BOT STATS ({b_mode} | ROTATE:{rot_st})", "----------------"]
             for idx, a in enumerate(accs, start=1):
                 st = a['status']
-                if st.startswith('STOP'):
-                    st_label = 'Rate Limited'
-                    icon = '🟡'
-                elif st.startswith('ERR'):
-                    st_label = 'Session Expired / Error'
-                    icon = '🔴'
-                else:
-                    st_label = 'Active'
-                    icon = '🟢'
+                icon = '🟡' if st.startswith('STOP') else ('🔴' if st.startswith('ERR') else '🟢')
                 crown = '👑 ' if idx == 1 else ''
-                lines.append(f"{idx}. {icon} {crown}@{a['username']} | {st_label} | Sent:{a['sent']} Fail:{a['failed']}")
+                lines.append(f"{idx}. {icon} {crown}@{a['username']} | {st} | Sent:{a['sent']} Fail:{a['failed']}")
             self._reply_by_mode(tid, '\n'.join(lines), m_item, cl)
 
-        # 10. !rotate on/off
         elif lower_cmd.startswith('!rotate'):
             arg = raw_text[7:].strip().lower()
             if arg == 'on':
@@ -2248,7 +2421,6 @@ class Engine:
                     cur = 'ON' if self.rotate_mode else 'OFF'
                 self._reply_by_mode(tid, f'ℹ️ Rotate Mode currently {cur}. Use: !rotate on / !rotate off', m_item, cl)
 
-        # 11. !say @bot <msg>
         elif lower_cmd.startswith('!say '):
             parts_s = raw_text[5:].strip().split(maxsplit=1)
             if len(parts_s) < 2 or not parts_s[1].strip():
@@ -2267,7 +2439,6 @@ class Engine:
             except Exception as e:
                 self._reply_by_mode(tid, f'❌ @{target_bot["username"]} send fail: {e}', m_item, cl)
 
-        # 12. !autoreply <trigger> | <response>
         elif lower_cmd.startswith('!autoreply '):
             body = raw_text[11:].strip()
             if '|' not in body:
@@ -2283,7 +2454,6 @@ class Engine:
                 self.auto_replies[trig_clean] = resp_clean
             self._reply_by_mode(tid, f'✅ Auto-Reply Set:\nTrigger: "{trig_clean}"\nReply: "{resp_clean}"', m_item, cl)
 
-        # 13. !delreply <trigger>
         elif lower_cmd.startswith('!delreply '):
             trig_clean = raw_text[10:].strip().lower()
             if not trig_clean:
@@ -2298,7 +2468,6 @@ class Engine:
             else:
                 self._reply_by_mode(tid, f'⚠️ Trigger "{trig_clean}" nahi mila.', m_item, cl)
 
-        # 14. !listreplies
         elif lower_cmd == '!listreplies':
             with self.lock:
                 ar_items = list(self.auto_replies.items())
@@ -2310,7 +2479,6 @@ class Engine:
                 lines.append(f"{idx}. {k} -> {v}")
             self._reply_by_mode(tid, '\n'.join(lines), m_item, cl)
 
-        # 15. !clone @user
         elif lower_cmd.startswith('!clone '):
             target_u = raw_text[7:].strip().lstrip('@')
             if not target_u:
@@ -2323,7 +2491,6 @@ class Engine:
             except Exception as e:
                 self._reply_by_mode(tid, f'❌ Clone Failed (@{target_u}): {e}', m_item, cl)
 
-        # 16. !res
         elif lower_cmd == '!res' or lower_cmd.startswith('!res '):
             bot_arg = raw_text[4:].strip()
             ok, msg_res = self._reset_bots_profile(specific_bot_ident=bot_arg, all_bots=False)
@@ -2332,7 +2499,6 @@ class Engine:
             else:
                 self._reply_by_mode(tid, f'⚠️ {msg_res}', m_item, cl)
 
-        # 17. !cloneall @user
         elif lower_cmd.startswith('!cloneall '):
             target_u = raw_text[10:].strip().lstrip('@')
             if not target_u:
@@ -2347,7 +2513,6 @@ class Engine:
             except Exception as e:
                 self._reply_by_mode(tid, f'❌ CloneAll Failed (@{target_u}): {e}', m_item, cl)
 
-        # 18. !resall
         elif lower_cmd == '!resall':
             ok, msg_res = self._reset_bots_profile(all_bots=True)
             if ok:
@@ -2355,7 +2520,6 @@ class Engine:
             else:
                 self._reply_by_mode(tid, f'⚠️ {msg_res}', m_item, cl)
 
-        # 19. !eco
         elif lower_cmd == '!eco':
             with self.lock:
                 self.bot_mode = 'eco'
@@ -2363,7 +2527,6 @@ class Engine:
             self.add_log('INFO', f'[XNS V2 IG] Mode switched to !ECO (@{main_u})')
             self._reply_by_mode(tid, f'🌿 ECO MODE ON — Sirf Main Bot (@{main_u}) reply karega.', m_item, cl)
 
-        # 20. !rage
         elif lower_cmd == '!rage':
             with self.lock:
                 self.bot_mode = 'rage'
@@ -2371,7 +2534,6 @@ class Engine:
             self.add_log('WARN', f'[XNS V2 IG] Mode switched to !RAGE (All {bot_cnt} bots)')
             self._reply_by_mode(tid, f'🔥 RAGE MODE ON — Ab saare {bot_cnt} bots reply aur task karenge!', m_item, cl)
 
-        # 21. !tts <text>
         elif lower_cmd.startswith('!tts '):
             tts_text = raw_text[5:].strip()
             if not tts_text:
@@ -2379,7 +2541,6 @@ class Engine:
                 return
             self._send_hindi_tts_task(tts_text, m_item)
 
-        # 22. !ncp <group name>
         elif lower_cmd.startswith('!ncp '):
             new_gc_name = raw_text[5:].strip()
             if not new_gc_name:
@@ -2396,12 +2557,10 @@ class Engine:
             else:
                 self._reply_by_mode(tid, f'❌ NC Lock Failed: {res.get("error")}', m_item, cl)
 
-        # 23. !freenc
         elif lower_cmd == '!freenc':
             self.set_name_lock('', enable=False)
             self._reply_by_mode(tid, '🔓 NC Guard Unlocked! Group name is now free.', m_item, cl)
 
-        # 24. !poll
         elif lower_cmd.startswith('!poll '):
             body = raw_text[6:].strip()
             parts_p = [p.strip() for p in body.split('!')]
@@ -2428,7 +2587,6 @@ class Engine:
             self.task_stop_event.clear()
             self._run_poll_blast(q_text, opt_cnt, snd_cnt, m_item)
 
-        # 25. !listadmins
         elif lower_cmd == '!listadmins':
             with self.lock:
                 co_list = list(self.coadmins.values())
@@ -2440,12 +2598,10 @@ class Engine:
             )
             self._reply_by_mode(tid, msg_out, m_item, cl)
 
-        # 26. !ping
         elif lower_cmd == '!ping':
             lat_ms = random.randint(4, 12)
             self._reply_by_mode(tid, f'🏓 Pong! XNS V2 IG Online | Response: {lat_ms}ms', m_item, cl)
 
-        # 27. !status
         elif lower_cmd == '!status':
             with self.lock:
                 s_sent = self.sent_count
@@ -2468,7 +2624,6 @@ class Engine:
             )
             self._reply_by_mode(tid, status_msg, m_item, cl)
 
-        # 28. !health
         elif lower_cmd == '!health':
             with self.lock:
                 acc_snap = [
@@ -2481,7 +2636,6 @@ class Engine:
                 lines.append(f"{icon} @{u} | {st} | Sent:{ok_c} Fail:{fl_c}")
             self._reply_by_mode(tid, '\n'.join(lines), m_item, cl)
 
-        # 29. !xsong <song name>
         elif lower_cmd.startswith('!xsong'):
             song_q = raw_text[6:].strip()
             if not song_q:
@@ -2489,7 +2643,6 @@ class Engine:
             else:
                 self._safe_song_task(song_q, sender_name, cl, tid, m_item)
 
-        # 29b. !xyt <song name>
         elif lower_cmd.startswith('!xyt'):
             yt_q = raw_text[4:].strip()
             if not yt_q:
@@ -2497,7 +2650,6 @@ class Engine:
             else:
                 self._download_and_send_xyt(yt_q, sender_name, m_item)
 
-        # 30. !reel <link>
         elif lower_cmd.startswith('!reel'):
             reel_link = raw_text[5:].strip()
             if not reel_link or 'instagram.com/' not in reel_link:
@@ -2505,7 +2657,6 @@ class Engine:
                 return
             self._download_and_send_reel(reel_link, sender_name, m_item)
 
-        # 31. !pro @user
         elif lower_cmd.startswith('!pro'):
             target_u = raw_text[4:].strip().lstrip('@')
             if not target_u:
@@ -2513,7 +2664,6 @@ class Engine:
                 return
             self._send_profile_dossier(target_u, m_item)
 
-        # 32. !slide <text> | <count>
         elif lower_cmd.startswith('!slide '):
             body = raw_text[7:].strip()
             if '|' not in body:
@@ -2532,7 +2682,6 @@ class Engine:
             self.task_stop_event.clear()
             self._run_counted_slide(s_text, s_cnt)
 
-        # 33. !loop <msg> | <count>
         elif lower_cmd.startswith('!loop '):
             body = raw_text[6:].strip()
             if '|' not in body:
@@ -2551,7 +2700,6 @@ class Engine:
             self.task_stop_event.clear()
             self._run_counted_loop(l_text, l_cnt, m_item)
 
-        # 34. !reactall <emoji> or !react <emoji>
         elif lower_cmd.startswith('!reactall') or lower_cmd.startswith('!react'):
             parts_r = raw_text.split(maxsplit=1)
             emoji = parts_r[1].strip().split()[0] if len(parts_r) > 1 and parts_r[1].strip() else '❤️'
@@ -2584,7 +2732,6 @@ class Engine:
                 cl
             )
 
-        # 35. !sall or !stopreact
         elif lower_cmd in ('!sall', '!stopreact'):
             with self.lock:
                 prev_emoji = self.auto_react_emoji
@@ -2595,12 +2742,10 @@ class Engine:
             else:
                 self._reply_by_mode(tid, '🛑 Auto-React is already OFF.', m_item, cl)
 
-        # 36. !stop
         elif lower_cmd == '!stop':
             self.task_stop_event.set()
             self._reply_by_mode(tid, '⏹️ Active blast task stopped.', m_item, cl)
 
-        # 37. !help
         elif lower_cmd == '!help':
             help_txt = self._get_help_page_text(1)
             with self.lock:
@@ -2623,7 +2768,6 @@ class Engine:
                 }
             self.add_log('INFO', f'[HELP] Page 1 sent (item_id: {sent_id or "pending"})')
 
-        # 38. !p <page>
         elif lower_cmd.startswith('!p'):
             p_raw = raw_text[2:].strip().split()
             if not p_raw or not p_raw[0].isdigit():
@@ -2669,21 +2813,20 @@ class Engine:
                     }
 
     def _single_poll_agent_worker(self, agent_id, start_delay):
-        """Overclocked staggered polling worker for instantaneous command & auto-reply capture."""
         if start_delay > 0:
             self.stop_event.wait(timeout=start_delay)
 
         cursor = agent_id
         while not self.stop_event.is_set():
             with self.lock:
-                accs = list(self.accounts)
+                accs = [a for a in self.accounts if not a.get('paused', False)]
                 tid = self.thread_id
                 adm_pk = self.admin_pk
                 adm_user = self.admin_username
                 coadm_map = dict(self.coadmins)
                 react_emoji = self.auto_react_emoji
                 ar_map = dict(self.auto_replies)
-                bot_pks = {a['pk'] for a in accs}
+                bot_pks = {a['pk'] for a in self.accounts}
 
             if not accs or not tid:
                 break
@@ -2781,7 +2924,7 @@ class Engine:
         cursor = 0
         while not self.stop_event.is_set():
             with self.lock:
-                accs = list(self.accounts)
+                accs = [a for a in self.accounts if not a.get('paused', False)]
                 tid = self.thread_id
             if not accs or not tid:
                 break
@@ -2833,7 +2976,7 @@ class Engine:
         cursor = 0
         while not self.stop_event.is_set():
             with self.lock:
-                accs = list(self.accounts)
+                accs = [a for a in self.accounts if not a.get('paused', False)]
                 tid = self.thread_id
             if not accs or not tid:
                 break
@@ -2865,7 +3008,11 @@ class Engine:
         def send_one(wave_num, acc_idx, agent_num):
             if self.stop_event.is_set():
                 return
+            if acc_idx >= len(accounts_ref):
+                return
             acc = accounts_ref[acc_idx]
+            if acc.get('paused', False):
+                return
             cl = acc['cl']
             uname = acc['username']
 
@@ -2935,6 +3082,32 @@ class Engine:
 
     def snapshot(self):
         with self.lock:
+            now_ts = time.time()
+            acc_list = []
+            for a in self.accounts:
+                up_s = int(now_ts - a.get('joined_ts', now_ts))
+                m_u, s_u = divmod(up_s, 60)
+                acc_list.append({
+                    'username': a['username'],
+                    'full_name': a.get('full_name', a['username']),
+                    'pk': a['pk'],
+                    'mask': a['mask'],
+                    'agents': a['agents'],
+                    'sent': a['sent'],
+                    'failed': a['failed'],
+                    'nc_done': a.get('nc_done', 0),
+                    'nc_fail': a.get('nc_fail', 0),
+                    'bio': a.get('bio', ''),
+                    'followers': a.get('followers', 0),
+                    'following': a.get('following', 0),
+                    'posts': a.get('posts', 0),
+                    'is_private': a.get('is_private', False),
+                    'avatar': a.get('avatar', ''),
+                    'paused': a.get('paused', False),
+                    'uptime': f'{m_u}m {s_u}s',
+                    'status': a['status'],
+                })
+
             return {
                 'running': self.running,
                 'mode': self.mode,
@@ -2955,17 +3128,7 @@ class Engine:
                 'sent_count': self.sent_count,
                 'failed_count': self.failed_count,
                 'wave_count': self.wave_count,
-                'accounts': [
-                    {
-                        'username': a['username'],
-                        'mask': a['mask'],
-                        'agents': a['agents'],
-                        'sent': a['sent'],
-                        'failed': a['failed'],
-                        'status': a['status'],
-                    }
-                    for a in self.accounts
-                ],
+                'accounts': acc_list,
                 'logs': list(self.logs),
             }
 
@@ -2977,22 +3140,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>XNS V2 IG // Command Panel</title>
+<title>🌙 XNS अब्बू 🌙 // Command Panel</title>
 <style>
   :root {
-    --bg-base: #070a0f;
-    --bg-card: rgba(15, 21, 32, 0.78);
-    --bg-sub: rgba(10, 14, 22, 0.85);
-    --border: rgba(56, 189, 248, 0.18);
-    --text-main: #f1f5f9;
+    --bg-base: #070a10;
+    --bg-card: #0b101b;
+    --bg-inner: #0e1525;
+    --bg-box: #070b14;
+    --border-card: rgba(56, 189, 248, 0.22);
+    --border-soft: rgba(148, 163, 184, 0.14);
+    --text-main: #f8fafc;
     --text-muted: #94a3b8;
     --neon-green: #10b981;
-    --neon-green-glow: rgba(16, 185, 129, 0.35);
     --neon-cyan: #38bdf8;
     --neon-purple: #a855f7;
-    --neon-pink: #ec4899;
-    --neon-red: #f43f5e;
     --neon-amber: #f59e0b;
+    --neon-red: #f43f5e;
   }
 
   * {
@@ -3005,11 +3168,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     min-height: 100vh;
     background-color: var(--bg-base);
     background-image:
-      radial-gradient(circle at 15% 15%, rgba(16, 185, 129, 0.12), transparent 35%),
-      radial-gradient(circle at 85% 20%, rgba(56, 189, 248, 0.12), transparent 38%),
-      radial-gradient(circle at 50% 90%, rgba(168, 85, 247, 0.10), transparent 45%);
+      radial-gradient(circle at 20% 10%, rgba(16, 185, 129, 0.08), transparent 35%),
+      radial-gradient(circle at 80% 15%, rgba(56, 189, 248, 0.09), transparent 38%),
+      radial-gradient(circle at 50% 95%, rgba(168, 85, 247, 0.08), transparent 45%);
     color: var(--text-main);
-    padding: 24px 16px;
+    padding: 16px 12px 40px 12px;
     display: flex;
     justify-content: center;
   }
@@ -3019,7 +3182,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     position: fixed;
     inset: 0;
     z-index: 9999;
-    background: rgba(4, 7, 13, 0.96);
+    background: rgba(4, 7, 13, 0.97);
     backdrop-filter: blur(22px);
     -webkit-backdrop-filter: blur(22px);
     display: flex;
@@ -3028,25 +3191,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
     padding: 20px;
     transition: opacity 0.55s ease, visibility 0.55s ease;
   }
-
   .auth-overlay.hidden {
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
   }
-
   .auth-box {
     width: 100%;
-    max-width: 440px;
-    background: rgba(13, 19, 30, 0.9);
+    max-width: 430px;
+    background: #0c1220;
     border: 1px solid rgba(56, 189, 248, 0.35);
     border-radius: 24px;
-    padding: 32px 26px;
+    padding: 30px 24px;
     text-align: center;
-    box-shadow: 0 25px 60px rgba(0, 0, 0, 0.8), 0 0 35px rgba(56, 189, 248, 0.15);
-    animation: fadeIn 0.4s ease-out;
+    box-shadow: 0 25px 60px rgba(0, 0, 0, 0.85), 0 0 35px rgba(56, 189, 248, 0.14);
   }
-
   .auth-badge {
     display: inline-block;
     padding: 5px 12px;
@@ -3057,38 +3216,30 @@ HTML_PAGE = r"""<!DOCTYPE html>
     background: rgba(168, 85, 247, 0.16);
     border: 1px solid rgba(168, 85, 247, 0.45);
     color: #d8b4fe;
-    margin-bottom: 14px;
+    margin-bottom: 12px;
   }
-
   .auth-title {
-    font-size: 21px;
+    font-size: 20px;
     font-weight: 800;
     margin: 0 0 8px 0;
-    background: linear-gradient(90deg, #34d399, #38bdf8, #c084fc);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
+    color: #f8fafc;
   }
-
   .auth-sub {
     font-size: 11.5px;
     color: var(--text-muted);
-    margin-bottom: 22px;
+    margin-bottom: 20px;
   }
-
   .auth-input-wrap {
     display: flex;
     gap: 8px;
     margin-bottom: 14px;
   }
-
   .auth-input-wrap input {
     text-align: center;
     letter-spacing: 2.5px;
     font-weight: 800;
     font-size: 14px;
-    border-color: rgba(56, 189, 248, 0.35);
   }
-
   .auth-btn {
     width: 100%;
     padding: 13px;
@@ -3102,14 +3253,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     background: linear-gradient(135deg, #10b981, #0ea5e9);
     color: #03150e;
     box-shadow: 0 8px 24px rgba(16, 185, 129, 0.35);
-    transition: transform 0.2s ease, box-shadow 0.2s ease;
   }
-
-  .auth-btn:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 10px 30px rgba(16, 185, 129, 0.5);
-  }
-
   .auth-err {
     margin-top: 12px;
     font-size: 11.5px;
@@ -3117,534 +3261,690 @@ HTML_PAGE = r"""<!DOCTYPE html>
     color: #fb7185;
     min-height: 18px;
   }
-
   @keyframes shakeBox {
     0%, 100% { transform: translateX(0); }
     20%, 60% { transform: translateX(-9px); }
     40%, 80% { transform: translateX(9px); }
   }
-
   .shake {
     animation: shakeBox 0.38s ease;
     border-color: #f43f5e !important;
-    box-shadow: 0 0 28px rgba(244, 63, 94, 0.45) !important;
   }
-
-  /* WELCOME ANIMATION SCREEN */
   .welcome-screen {
     display: none;
     text-align: center;
-    padding: 28px 18px;
+    padding: 24px 14px;
   }
-
   .welcome-glow {
-    font-size: 24px;
+    font-size: 23px;
     font-weight: 900;
-    letter-spacing: 1.8px;
+    letter-spacing: 1.6px;
     background: linear-gradient(90deg, #34d399, #38bdf8, #c084fc, #34d399);
     background-size: 250% auto;
     -webkit-background-clip: text;
     -webkit-text-fill-color: transparent;
-    animation: shineGrad 1.6s linear infinite, popScale 0.55s cubic-bezier(0.16, 1, 0.3, 1);
-    text-shadow: 0 0 28px rgba(56, 189, 248, 0.35);
+    animation: shineGrad 1.5s linear infinite, popScale 0.5s ease-out;
     margin-bottom: 14px;
   }
-
-  @keyframes shineGrad {
-    to { background-position: 250% center; }
-  }
-
-  @keyframes popScale {
-    0% { opacity: 0; transform: scale(0.78); }
-    100% { opacity: 1; transform: scale(1); }
-  }
-
+  @keyframes shineGrad { to { background-position: 250% center; } }
+  @keyframes popScale { 0% { opacity: 0; transform: scale(0.8); } 100% { opacity: 1; transform: scale(1); } }
   .welcome-bar-track {
     width: 100%;
     height: 6px;
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.08);
     overflow: hidden;
-    margin: 16px 0 10px 0;
+    margin: 14px 0 10px 0;
   }
-
   .welcome-bar-fill {
     width: 0%;
     height: 100%;
     border-radius: 999px;
     background: linear-gradient(90deg, #10b981, #38bdf8, #a855f7);
-    box-shadow: 0 0 14px #38bdf8;
-    animation: fillProgress 1.6s ease-out forwards;
+    animation: fillProgress 1.55s ease-out forwards;
   }
-
-  @keyframes fillProgress {
-    0% { width: 0%; }
-    100% { width: 100%; }
-  }
-
+  @keyframes fillProgress { 0% { width: 0%; } 100% { width: 100%; } }
   .welcome-sub {
     font-size: 11px;
-    letter-spacing: 1.2px;
+    letter-spacing: 1.1px;
     color: #34d399;
     font-weight: 700;
   }
 
+  /* MAIN SHELL */
   .shell {
     width: 100%;
-    max-width: 820px;
+    max-width: 680px;
     display: none;
-    animation: fadeIn 0.45s ease-out;
+    flex-direction: column;
+    gap: 14px;
   }
 
-  @keyframes fadeIn {
-    from { opacity: 0; transform: translateY(10px); }
-    to { opacity: 1; transform: translateY(0); }
+  .panel-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-card);
+    border-radius: 22px;
+    padding: 18px;
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55);
   }
 
-  .top-pills {
+  /* HEADER BRAND BAR */
+  .brand-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .brand-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .moon-logo {
+    width: 44px;
+    height: 44px;
+    border-radius: 14px;
+    background: linear-gradient(145deg, #162136, #0d1322);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 20px;
+    box-shadow: 0 0 18px rgba(56, 189, 248, 0.2);
+  }
+  .brand-title {
+    font-size: 21px;
+    font-weight: 900;
+    font-style: italic;
+    letter-spacing: 0.6px;
+    color: #f8fafc;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .mode-pill-top {
+    padding: 7px 14px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.7px;
+    background: rgba(56, 189, 248, 0.1);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #38bdf8;
+    white-space: nowrap;
+  }
+
+  .header-pills-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 10px;
-    margin-bottom: 16px;
+    gap: 8px;
   }
-
-  .pill {
+  .hpill {
     display: inline-flex;
     align-items: center;
     gap: 7px;
     padding: 7px 14px;
     border-radius: 999px;
-    font-size: 11.5px;
-    font-weight: 700;
-    letter-spacing: 0.6px;
-    background: rgba(15, 23, 42, 0.85);
-    border: 1px solid var(--border);
-    color: var(--text-main);
-    box-shadow: 0 4px 15px rgba(0, 0, 0, 0.35);
-    transition: all 0.25s ease;
-  }
-
-  .pill.status-idle {
-    border-color: rgba(148, 163, 184, 0.3);
-    color: #cbd5e1;
-  }
-
-  .pill.status-run {
-    border-color: var(--neon-green);
-    background: rgba(16, 185, 129, 0.14);
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.5px;
+    background: rgba(16, 185, 129, 0.12);
+    border: 1px solid rgba(16, 185, 129, 0.45);
     color: #34d399;
-    box-shadow: 0 0 18px var(--neon-green-glow);
   }
-
-  .dot {
+  .hpill.stop-btn {
+    background: rgba(244, 63, 94, 0.14);
+    border-color: rgba(244, 63, 94, 0.55);
+    color: #fda4af;
+    cursor: pointer;
+    transition: all 0.2s ease;
+  }
+  .hpill.stop-btn:hover {
+    background: rgba(244, 63, 94, 0.28);
+  }
+  .hpill.idle-pill {
+    background: rgba(15, 23, 42, 0.85);
+    border-color: rgba(56, 189, 248, 0.3);
+    color: #7dd3fc;
+  }
+  .dot-live {
     width: 8px;
     height: 8px;
     border-radius: 50%;
-    background: #64748b;
-  }
-
-  .status-run .dot {
     background: #10b981;
     box-shadow: 0 0 8px #10b981;
-    animation: pulse 1.2s infinite;
   }
 
-  @keyframes pulse {
-    0%, 100% { transform: scale(1); opacity: 1; }
-    50% { transform: scale(1.4); opacity: 0.5; }
-  }
-
-  .pill.cyan { border-color: rgba(56, 189, 248, 0.35); color: #7dd3fc; }
-  .pill.green { border-color: rgba(16, 185, 129, 0.4); color: #34d399; }
-  .pill.red { border-color: rgba(244, 63, 94, 0.4); color: #fda4af; }
-  .pill.purple { border-color: rgba(168, 85, 247, 0.45); color: #d8b4fe; }
-  .pill.amber { border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; }
-
-  .card {
+  /* 4-TAB NAVIGATION BAR */
+  .nav-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
     background: var(--bg-card);
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
-    border: 1px solid var(--border);
-    border-radius: 24px;
-    padding: 26px 24px;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border-card);
+    border-radius: 22px;
+    padding: 10px;
   }
-
-  .header-row {
+  .nav-tab {
     display: flex;
-    justify-content: space-between;
+    flex-direction: column;
     align-items: center;
-    margin-bottom: 18px;
-    padding-bottom: 14px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    justify-content: center;
+    gap: 6px;
+    padding: 10px 6px;
+    border-radius: 16px;
+    cursor: pointer;
+    transition: all 0.22s ease;
+    border: 1px solid transparent;
+    background: transparent;
   }
-
-  h1 {
-    margin: 0;
-    font-size: 20px;
+  .nav-tab:hover {
+    background: rgba(255, 255, 255, 0.03);
+  }
+  .nav-tab.active {
+    background: #ffffff;
+    box-shadow: 0 6px 20px rgba(255, 255, 255, 0.15);
+  }
+  .tab-badge {
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 10.5px;
     font-weight: 800;
     letter-spacing: 0.4px;
-    background: linear-gradient(90deg, #34d399, #38bdf8, #c084fc);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    color: #38bdf8;
+    white-space: nowrap;
+  }
+  .nav-tab.active .tab-badge {
+    background: #0ea5e9;
+    border-color: #0ea5e9;
+    color: #ffffff;
+  }
+  .tab-label {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--text-muted);
+  }
+  .nav-tab.active .tab-label {
+    color: #0f172a;
+    font-weight: 800;
   }
 
-  .tag-xns {
-    font-size: 11px;
-    padding: 4px 10px;
-    border-radius: 8px;
-    background: rgba(168, 85, 247, 0.15);
-    border: 1px solid rgba(168, 85, 247, 0.35);
-    color: #d8b4fe;
+  /* TELEMETRY & TARGET GC CARD */
+  .tele-row {
+    display: grid;
+    grid-template-columns: 95px 1fr;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .tele-row:last-child {
+    margin-bottom: 0;
+  }
+  .tele-lbl {
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.8px;
+    color: #64748b;
+    text-transform: uppercase;
+  }
+  .gc-pill-box {
+    padding: 9px 14px;
+    border-radius: 13px;
+    background: rgba(245, 158, 11, 0.08);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fcd34d;
+    font-size: 11.5px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .timing-bar-wrap {
+    width: 100%;
+    height: 12px;
+    border-radius: 999px;
+    background: #070b14;
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    overflow: hidden;
+    padding: 2px;
+  }
+  .timing-bar-fill {
+    width: 72%;
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #10b981, #38bdf8);
+    box-shadow: 0 0 12px rgba(56, 189, 248, 0.45);
+    transition: width 0.3s ease;
+  }
+  .var-pill-box {
+    padding: 9px 14px;
+    border-radius: 13px;
+    background: #080d18;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    color: #cbd5e1;
+    font-size: 11.5px;
     font-weight: 700;
   }
 
-  .sub-box {
-    background: var(--bg-sub);
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    border-radius: 18px;
-    padding: 16px;
-    margin-top: 16px;
-    transition: border-color 0.25s ease;
+  /* NC GUARD STATUS STRIP */
+  .nc-strip {
+    background: rgba(16, 185, 129, 0.13);
+    border: 1px solid rgba(16, 185, 129, 0.45);
+    border-radius: 16px;
+    padding: 13px 16px;
+    color: #34d399;
+    font-size: 12px;
+    font-weight: 800;
+    box-shadow: 0 0 20px rgba(16, 185, 129, 0.12);
+  }
+  .nc-strip.off {
+    background: rgba(15, 23, 42, 0.8);
+    border-color: rgba(148, 163, 184, 0.2);
+    color: #94a3b8;
+    box-shadow: none;
   }
 
-  .sub-box:hover {
-    border-color: rgba(56, 189, 248, 0.25);
+  /* ACCOUNT PROFILE CARD (ACC1 / ACC2) */
+  .acc-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-card);
+    border-radius: 22px;
+    padding: 18px;
+    margin-bottom: 14px;
+    box-shadow: 0 12px 35px rgba(0, 0, 0, 0.5);
   }
-
-  .sub-head {
+  .acc-top-bar {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-bottom: 12px;
-    font-size: 12px;
-    font-weight: 700;
-    letter-spacing: 0.7px;
-    color: var(--neon-cyan);
+    gap: 8px;
+    margin-bottom: 16px;
   }
-
-  .label {
-    display: block;
+  .acc-top-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .acc-tag {
+    padding: 5px 11px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 800;
+    background: rgba(16, 185, 129, 0.16);
+    border: 1px solid rgba(16, 185, 129, 0.45);
+    color: #34d399;
+  }
+  .acc-ready-pill {
+    padding: 5px 12px;
+    border-radius: 999px;
     font-size: 11px;
     font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.8px;
-    color: var(--text-muted);
-    margin: 14px 0 6px 2px;
+    background: rgba(16, 185, 129, 0.1);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    color: #6ee7b7;
+  }
+  .acc-top-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .btn-sync {
+    padding: 6px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: rgba(15, 23, 42, 0.9);
+    color: #e2e8f0;
+    font-size: 11px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+  .btn-sync:hover {
+    border-color: #38bdf8;
+    color: #38bdf8;
+  }
+  .btn-close-acc {
+    width: 28px;
+    height: 28px;
+    border-radius: 9px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: rgba(15, 23, 42, 0.9);
+    color: #94a3b8;
+    font-size: 12px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+  .btn-close-acc:hover {
+    border-color: #f43f5e;
+    color: #fda4af;
   }
 
-  input, textarea {
+  .acc-profile-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+  .avatar-ring {
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    padding: 2.5px;
+    background: linear-gradient(135deg, #a855f7, #38bdf8, #10b981);
+    flex-shrink: 0;
+  }
+  .avatar-inner {
     width: 100%;
-    padding: 11px 14px;
-    border: 1px solid rgba(148, 163, 184, 0.22);
-    border-radius: 12px;
-    font-size: 12.5px;
-    background: rgba(6, 9, 15, 0.85);
+    height: 100%;
+    border-radius: 50%;
+    background: #0f172a;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 22px;
+    font-weight: 900;
+    color: #38bdf8;
+  }
+  .avatar-inner img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .acc-handle-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 5px;
+  }
+  .acc-handle {
+    font-size: 18px;
+    font-weight: 900;
     color: #f8fafc;
-    outline: none;
-    transition: all 0.2s ease;
+  }
+  .privacy-pill {
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 800;
+  }
+  .privacy-pill.priv {
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fbbf24;
+  }
+  .privacy-pill.pub {
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #38bdf8;
+  }
+  .acc-uid-line {
+    font-size: 11px;
+    color: #94a3b8;
   }
 
-  input::placeholder, textarea::placeholder {
-    color: #475569;
+  .acc-action-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    margin-bottom: 14px;
+  }
+  .act-pill {
+    padding: 7px 12px;
+    border-radius: 10px;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: #0d1424;
+    color: #e2e8f0;
+    cursor: pointer;
+    transition: all 0.18s ease;
+  }
+  .act-pill:hover {
+    transform: translateY(-1px);
+  }
+  .act-pill.scan {
+    border-color: rgba(56, 189, 248, 0.45);
+    background: rgba(56, 189, 248, 0.12);
+    color: #38bdf8;
+  }
+  .act-pill.stop {
+    border-color: rgba(148, 163, 184, 0.35);
+    color: #f8fafc;
   }
 
-  input:focus, textarea:focus {
-    border-color: var(--neon-green);
-    box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18);
-  }
-
-  textarea {
-    min-height: 82px;
-    resize: vertical;
+  .bio-box {
+    background: var(--bg-box);
+    border: 1px solid var(--border-soft);
+    border-radius: 13px;
+    padding: 11px 14px;
+    font-size: 11px;
+    font-style: italic;
+    color: #94a3b8;
+    margin-bottom: 12px;
     line-height: 1.45;
   }
 
+  .stat-mini-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    margin-bottom: 12px;
+  }
+  .sm-pill {
+    padding: 6px 11px;
+    border-radius: 10px;
+    background: #0b111e;
+    border: 1px solid var(--border-soft);
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #cbd5e1;
+  }
+  .sm-pill.mode-badge {
+    border-color: rgba(56, 189, 248, 0.35);
+    color: #38bdf8;
+  }
+
+  .acc-counters-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    background: var(--bg-box);
+    border: 1px solid var(--border-soft);
+    border-radius: 14px;
+    padding: 12px 8px;
+    text-align: center;
+  }
+  .cnt-num {
+    font-size: 16px;
+    font-weight: 900;
+    display: block;
+    margin-bottom: 3px;
+  }
+  .cnt-lbl {
+    font-size: 10px;
+    color: #64748b;
+    font-weight: 700;
+  }
+
+  /* FORM ELEMENTS FOR SETTINGS & MODES TABS */
+  .sec-title {
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: 0.8px;
+    color: #38bdf8;
+    margin-bottom: 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .lbl {
+    display: block;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.7px;
+    color: #94a3b8;
+    text-transform: uppercase;
+    margin: 12px 0 6px 2px;
+  }
+  input, textarea {
+    width: 100%;
+    padding: 11px 13px;
+    border-radius: 12px;
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: #060912;
+    color: #f8fafc;
+    font-size: 12px;
+    outline: none;
+  }
+  input:focus, textarea:focus {
+    border-color: #10b981;
+  }
+  textarea {
+    min-height: 85px;
+    resize: vertical;
+  }
+  .mini-btn {
+    padding: 7px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    background: rgba(56, 189, 248, 0.12);
+    color: #7dd3fc;
+    font-size: 11px;
+    font-weight: 800;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .mini-btn.del {
+    border-color: rgba(244, 63, 94, 0.4);
+    background: rgba(244, 63, 94, 0.12);
+    color: #fda4af;
+  }
+  .mini-btn.lock {
+    border-color: rgba(16, 185, 129, 0.45);
+    background: rgba(16, 185, 129, 0.14);
+    color: #34d399;
+  }
+  .flex-row {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
   .mode-grid {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(3, 1fr);
     gap: 8px;
     margin-top: 6px;
   }
-
-  @media (max-width: 720px) {
+  @media (max-width: 560px) {
     .mode-grid { grid-template-columns: 1fr 1fr; }
   }
-
   .mode-card {
-    padding: 10px 10px;
-    border-radius: 13px;
+    padding: 11px 10px;
+    border-radius: 14px;
     border: 1px solid rgba(148, 163, 184, 0.22);
-    background: rgba(6, 9, 15, 0.75);
+    background: #070b14;
     cursor: pointer;
-    transition: all 0.2s ease;
-    text-align: left;
   }
-
-  .mode-card:hover {
-    border-color: rgba(56, 189, 248, 0.45);
+  .mode-card.active {
+    border-color: #38bdf8;
+    background: rgba(56, 189, 248, 0.14);
+    box-shadow: 0 0 15px rgba(56, 189, 248, 0.2);
   }
-
-  .mode-card.active-normal {
-    border-color: var(--neon-cyan);
-    background: rgba(56, 189, 248, 0.12);
-    box-shadow: 0 0 16px rgba(56, 189, 248, 0.22);
-  }
-
-  .mode-card.active-slide {
-    border-color: var(--neon-amber);
-    background: rgba(245, 158, 11, 0.12);
-    box-shadow: 0 0 16px rgba(245, 158, 11, 0.22);
-  }
-
-  .mode-card.active-tts {
-    border-color: var(--neon-pink);
-    background: rgba(236, 72, 153, 0.13);
-    box-shadow: 0 0 16px rgba(236, 72, 153, 0.25);
-  }
-
-  .mode-card.active-song {
-    border-color: var(--neon-purple);
-    background: rgba(168, 85, 247, 0.15);
-    box-shadow: 0 0 16px rgba(168, 85, 247, 0.28);
-  }
-
-  .mode-card.active-userbot {
-    border-color: var(--neon-green);
-    background: rgba(16, 185, 129, 0.15);
-    box-shadow: 0 0 16px rgba(16, 185, 129, 0.30);
-  }
-
-  .mode-title {
+  .mode-t {
     font-size: 11px;
     font-weight: 800;
     color: #f8fafc;
     display: block;
-    margin-bottom: 4px;
+    margin-bottom: 3px;
   }
-
-  .mode-desc {
+  .mode-d {
     font-size: 9.8px;
     color: #94a3b8;
-    line-height: 1.32;
   }
-
-  .info-hint {
-    margin-top: 12px;
-    padding: 11px 14px;
-    border-radius: 12px;
-    background: rgba(168, 85, 247, 0.12);
-    border: 1px solid rgba(168, 85, 247, 0.38);
-    color: #e9d5ff;
-    font-size: 11.5px;
-    line-height: 1.5;
-    display: none;
-  }
-
-  .info-hint.green {
-    background: rgba(16, 185, 129, 0.12);
-    border-color: rgba(16, 185, 129, 0.4);
-    color: #a7f3d0;
-  }
-
-  .mini-btn {
-    padding: 6px 11px;
-    border-radius: 9px;
-    border: 1px solid rgba(56, 189, 248, 0.35);
-    background: rgba(56, 189, 248, 0.1);
-    color: #7dd3fc;
-    font-size: 11px;
-    font-weight: 700;
-    cursor: pointer;
-    transition: all 0.2s ease;
-  }
-
-  .mini-btn:hover {
-    background: rgba(56, 189, 248, 0.22);
-    transform: translateY(-1px);
-  }
-
-  .mini-btn.del {
-    border-color: rgba(244, 63, 94, 0.35);
-    background: rgba(244, 63, 94, 0.1);
-    color: #fda4af;
-  }
-
-  .mini-btn.del:hover {
-    background: rgba(244, 63, 94, 0.25);
-  }
-
-  .mini-btn.lock {
-    border-color: rgba(168, 85, 247, 0.45);
-    background: rgba(168, 85, 247, 0.15);
-    color: #d8b4fe;
-    white-space: nowrap;
-  }
-
-  .mini-btn.lock:hover {
-    background: rgba(168, 85, 247, 0.28);
-  }
-
-  .session-row, .inline-action-row {
-    display: flex;
-    gap: 8px;
-    margin-bottom: 9px;
-    animation: fadeIn 0.25s ease;
-  }
-
-  .session-row input, .inline-action-row input { flex: 1; }
-
-  .row-2 {
+  .big-actions {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 12px;
+    gap: 10px;
+    margin-top: 16px;
   }
-
-  .actions {
-    display: grid;
-    grid-template-columns: 1fr 1fr 0.8fr;
-    gap: 11px;
-    margin-top: 18px;
-  }
-
-  .btn {
-    padding: 13px 12px;
+  .btn-main {
+    padding: 13px;
     border-radius: 13px;
-    border: 1px solid transparent;
+    border: none;
     font-size: 12px;
     font-weight: 800;
-    letter-spacing: 0.7px;
-    cursor: pointer;
+    letter-spacing: 0.6px;
     text-transform: uppercase;
-    transition: all 0.22s ease;
+    cursor: pointer;
   }
-
-  .btn:hover:not(:disabled) {
-    transform: translateY(-2px);
-  }
-
-  .btn:active:not(:disabled) {
-    transform: translateY(0);
-  }
-
-  .btn:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-
   .btn-verify {
-    background: rgba(56, 189, 248, 0.14);
-    border-color: rgba(56, 189, 248, 0.5);
-    color: #7dd3fc;
+    background: rgba(56, 189, 248, 0.16);
+    border: 1px solid rgba(56, 189, 248, 0.5);
+    color: #38bdf8;
   }
-  .btn-verify:hover:not(:disabled) {
-    background: rgba(56, 189, 248, 0.25);
-    box-shadow: 0 6px 20px rgba(56, 189, 248, 0.25);
-  }
-
   .btn-start {
     background: linear-gradient(135deg, #10b981, #059669);
     color: #03150e;
-    box-shadow: 0 6px 20px rgba(16, 185, 129, 0.3);
   }
-  .btn-start:hover:not(:disabled) {
-    box-shadow: 0 8px 26px rgba(16, 185, 129, 0.5);
-  }
-
-  .btn-stop {
-    background: rgba(244, 63, 94, 0.16);
-    border-color: rgba(244, 63, 94, 0.55);
-    color: #fda4af;
-  }
-  .btn-stop:hover:not(:disabled) {
-    background: rgba(244, 63, 94, 0.3);
-    box-shadow: 0 6px 20px rgba(244, 63, 94, 0.28);
-  }
-
   .banner {
-    margin-top: 14px;
-    padding: 11px 14px;
+    margin-top: 12px;
+    padding: 10px 13px;
     border-radius: 12px;
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 700;
     display: none;
-    animation: fadeIn 0.25s ease;
-  }
-  .banner.err {
-    display: block;
-    background: rgba(244, 63, 94, 0.14);
-    color: #fda4af;
-    border: 1px solid rgba(244, 63, 94, 0.45);
   }
   .banner.ok {
     display: block;
     background: rgba(16, 185, 129, 0.14);
-    color: #6ee7b7;
     border: 1px solid rgba(16, 185, 129, 0.45);
+    color: #6ee7b7;
   }
-
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 12px;
-  }
-  th, td {
-    text-align: left;
-    padding: 9px 8px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-  }
-  th {
-    font-size: 10.5px;
-    color: var(--text-muted);
-    text-transform: uppercase;
-    letter-spacing: 0.6px;
-  }
-  tr:hover td {
-    background: rgba(255, 255, 255, 0.02);
-  }
-
-  .badge {
-    padding: 3px 8px;
-    border-radius: 7px;
-    font-size: 10.5px;
-    font-weight: 700;
-    background: rgba(56, 189, 248, 0.14);
-    border: 1px solid rgba(56, 189, 248, 0.35);
-    color: #7dd3fc;
-  }
-
-  .badge.ok {
-    background: rgba(16, 185, 129, 0.15);
-    border-color: rgba(16, 185, 129, 0.4);
-    color: #34d399;
-  }
-
-  .badge.bad {
-    background: rgba(244, 63, 94, 0.15);
-    border-color: rgba(244, 63, 94, 0.4);
+  .banner.err {
+    display: block;
+    background: rgba(244, 63, 94, 0.14);
+    border: 1px solid rgba(244, 63, 94, 0.45);
     color: #fda4af;
   }
 
   .log-box {
-    background: #04060a;
-    border: 1px solid rgba(16, 185, 129, 0.2);
-    border-radius: 13px;
-    padding: 12px 14px;
-    height: 210px;
+    background: #050810;
+    border: 1px solid rgba(56, 189, 248, 0.2);
+    border-radius: 14px;
+    padding: 12px;
+    height: 310px;
     overflow-y: auto;
-    font-size: 11.5px;
-    line-height: 1.6;
+    font-size: 11px;
+    line-height: 1.65;
   }
-
-  .log-box::-webkit-scrollbar { width: 6px; }
-  .log-box::-webkit-scrollbar-track { background: #04060a; }
-  .log-box::-webkit-scrollbar-thumb { background: #1e293b; border-radius: 4px; }
-
   .log-SENT { color: #34d399; }
   .log-SUCCESS { color: #38bdf8; }
   .log-WARN { color: #fbbf24; }
   .log-ERROR { color: #fb7185; }
   .log-INFO { color: #94a3b8; }
+
+  .gc-picker-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: #080d18;
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    margin-bottom: 8px;
+    font-size: 11.5px;
+  }
 </style>
 </head>
 <body>
@@ -3653,14 +3953,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div id="authOverlay" class="auth-overlay">
   <div id="authBox" class="auth-box">
     <div id="loginFormWrap">
-      <span class="auth-badge">XNS SECURITY GATE</span>
-      <h2 class="auth-title">AUTHENTICATION REQUIRED</h2>
-      <p class="auth-sub">Enter access password to unlock XNS IG Panel</p>
+      <span class="auth-badge">🌙 XNS SECURITY GATE 🌙</span>
+      <h2 class="auth-title">XNS अब्बू // LOCKED</h2>
+      <p class="auth-sub">Enter password to unlock XNS IG Command Panel</p>
       <div class="auth-input-wrap">
         <input id="panelPassInput" type="password" placeholder="ENTER PASSWORD" autocomplete="off" onkeydown="if(event.key==='Enter') verifyPanelPass()">
         <button type="button" class="mini-btn" onclick="togglePassMask(this)">SHOW</button>
       </div>
-      <button type="button" id="btnUnlock" class="auth-btn" onclick="verifyPanelPass()">UNLOCK PANEL</button>
+      <button type="button" class="auth-btn" onclick="verifyPanelPass()">UNLOCK PANEL</button>
       <div id="authErr" class="auth-err"></div>
     </div>
 
@@ -3669,151 +3969,196 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="welcome-bar-track">
         <div class="welcome-bar-fill"></div>
       </div>
-      <div class="welcome-sub">ACCESS GRANTED // INITIALIZING ENGINE...</div>
+      <div class="welcome-sub">🌙 XNS अब्बू ENGINE ONLINE // LOADING...</div>
     </div>
   </div>
 </div>
 
-<!-- MAIN PANEL UI (HIDDEN UNTIL PASSWORD VERIFIED) -->
+<!-- MAIN XNS अब्बू UI -->
 <div id="mainShell" class="shell">
-  <div class="top-pills">
-    <div class="pill status-idle" id="pillStatus"><span class="dot"></span><span id="statusText">IDLE</span></div>
-    <div class="pill amber" id="pillMode">MODE: NORMAL</div>
-    <div class="pill cyan" id="pillIds">VERIFIED IDs: 0</div>
-    <div class="pill cyan" id="pillAgents">WORKERS: 0</div>
-    <div class="pill green" id="pillSent">SENT: 0</div>
-    <div class="pill red" id="pillFailed">FAILED: 0</div>
-    <div class="pill purple" id="pillNc">NC GUARD: OFF</div>
-  </div>
 
-  <div class="card">
-    <div class="header-row">
-      <h1>XNS V2 IG // COMMAND PANEL</h1>
-      <span class="tag-xns">XNS V2 IG</span>
+  <!-- TOP BRAND & TELEMETRY CARD -->
+  <div class="panel-card">
+    <div class="brand-top">
+      <div class="brand-left">
+        <div class="moon-logo">🌙</div>
+        <div class="brand-title">XNS अब्बू <span>🌙</span></div>
+      </div>
+      <div id="topModePill" class="mode-pill-top">MODE: NORMAL</div>
     </div>
 
-    <div class="sub-box">
-      <div class="sub-head">
+    <div class="header-pills-row">
+      <div class="hpill"><span class="dot-live"></span><span id="pingBadge">ONLINE (12ms)</span></div>
+      <button type="button" class="hpill stop-btn" onclick="stopLoop()">[→ STOP ALL</button>
+      <div class="hpill idle-pill" id="runStatePill">● IDLE</div>
+    </div>
+  </div>
+
+  <!-- 4-TAB NAVIGATION -->
+  <div class="nav-tabs">
+    <div id="tabBtnAccounts" class="nav-tab active" onclick="switchTab('accounts')">
+      <span id="tabBadgeAccounts" class="tab-badge">0 Active</span>
+      <span class="tab-label">Accounts</span>
+    </div>
+    <div id="tabBtnSettings" class="nav-tab" onclick="switchTab('settings')">
+      <span class="tab-badge">Setup</span>
+      <span class="tab-label">Settings</span>
+    </div>
+    <div id="tabBtnModes" class="nav-tab" onclick="switchTab('modes')">
+      <span id="tabBadgeMode" class="tab-badge">NORMAL</span>
+      <span class="tab-label">Text &amp; Modes</span>
+    </div>
+    <div id="tabBtnLogs" class="nav-tab" onclick="switchTab('logs')">
+      <span id="tabBadgeLogs" class="tab-badge">0</span>
+      <span class="tab-label">Live Logs</span>
+    </div>
+  </div>
+
+  <!-- TARGET GCS / TIMING / VARIABLE CARD -->
+  <div class="panel-card">
+    <div class="tele-row">
+      <span class="tele-lbl">TARGET GCS</span>
+      <div id="targetGcBox" class="gc-pill-box">0 GC • Not verified yet (Go to Settings)</div>
+    </div>
+    <div class="tele-row">
+      <span class="tele-lbl">TIMING</span>
+      <div class="timing-bar-wrap">
+        <div id="timingBarFill" class="timing-bar-fill"></div>
+      </div>
+    </div>
+    <div class="tele-row">
+      <span class="tele-lbl">VARIABLE</span>
+      <div id="variableBox" class="var-pill-box">Agents: 0 | Sent: 0 | Failed: 0 | NC Reverts: 0</div>
+    </div>
+  </div>
+
+  <!-- NC GUARD STATUS BANNER -->
+  <div id="ncGuardStrip" class="nc-strip off">
+    NC Guard unlocked (Go to Settings to lock group name)
+  </div>
+
+  <!-- TAB 1: ACCOUNTS (ACC1 / ACC2 CARDS) -->
+  <div id="viewAccounts">
+    <div id="scannedGcWrap" class="panel-card" style="display:none; margin-bottom:14px;">
+      <div class="sec-title">
+        <span id="scannedGcTitle">📂 SCANNED GROUP CHATS</span>
+        <button type="button" class="mini-btn del" onclick="document.getElementById('scannedGcWrap').style.display='none'">CLOSE</button>
+      </div>
+      <div id="scannedGcList"></div>
+    </div>
+
+    <div id="accCardsContainer">
+      <div class="panel-card" style="text-align:center; color:#94a3b8; font-size:12px;">
+        No active accounts yet. Open <strong>Setup / Settings</strong> tab to add Session IDs &amp; Probe!
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 2: SETUP / SETTINGS -->
+  <div id="viewSettings" style="display:none;">
+    <div class="panel-card">
+      <div class="sec-title">
         <span>01. INSTAGRAM SESSION IDs (<span id="idCounter">1</span>/20)</span>
         <button type="button" class="mini-btn" onclick="addSessionRow()">+ ADD ID</button>
       </div>
       <div id="sessionList"></div>
-    </div>
 
-    <div class="sub-box">
-      <div class="sub-head">
-        <span>02. EXECUTION MODE, GROUP &amp; SETTINGS</span>
-        <span id="groupBadge" class="badge">NOT VERIFIED</span>
-      </div>
-
-      <label class="label">Select Mode</label>
-      <div class="mode-grid">
-        <div id="cardNormal" class="mode-card active-normal" onclick="selectMode('normal')">
-          <span class="mode-title">NORMAL MODE</span>
-          <span class="mode-desc">Simultaneous text broadcast loop.</span>
-        </div>
-        <div id="cardSlide" class="mode-card" onclick="selectMode('slide')">
-          <span class="mode-title">SLIDE MODE</span>
-          <span class="mode-desc">Swipe-quotes chat messages loop.</span>
-        </div>
-        <div id="cardTts" class="mode-card" onclick="selectMode('tts')">
-          <span class="mode-title">TTS EXE MODE</span>
-          <span class="mode-desc">Hindi TTS Voice Note wave loop.</span>
-        </div>
-        <div id="cardSong" class="mode-card" onclick="selectMode('song')">
-          <span class="mode-title">SONG MODE</span>
-          <span class="mode-desc">Public !xnssong / !xyt listener.</span>
-        </div>
-        <div id="cardUserbot" class="mode-card" onclick="selectMode('userbot')">
-          <span class="mode-title">XNS V2 IG BOT</span>
-          <span class="mode-desc">ECO/RAGE Multi-GC Userbot.</span>
-        </div>
-      </div>
-
-      <label class="label">Instagram Group Link (Direct Thread URL)</label>
+      <label class="lbl">Instagram Group Link (Direct Thread URL)</label>
       <input id="groupUrl" type="text" placeholder="https://www.instagram.com/direct/t/THREAD_ID/">
 
       <div id="userbotAdminWrap" style="display:none;">
-        <label class="label">Main Bot Admin @Username (Required for XNS V2 IG)</label>
+        <label class="lbl">Main Bot Admin @Username (For XNS V2 IG Mode)</label>
         <input id="adminUsername" type="text" placeholder="Enter Main Admin @username">
       </div>
 
-      <label class="label">Please Enter Group New Name (Auto-Revert Lock)</label>
-      <div class="inline-action-row">
-        <input id="groupNewName" type="text" placeholder="Enter group new name (bot will auto-revert if anyone changes it)">
-        <button type="button" class="mini-btn lock" onclick="lockGroupName(true)">LOCK NAME</button>
-        <button type="button" class="mini-btn del" onclick="lockGroupName(false)">UNLOCK</button>
+      <label class="lbl">Group Name Lock (Auto-Revert NC Guard)</label>
+      <div class="flex-row">
+        <input id="groupNewName" type="text" placeholder="Enter group new name to lock...">
+        <button type="button" class="mini-btn lock" onclick="lockGroupName(true)">LOCK NC</button>
+        <button type="button" class="mini-btn del" onclick="lockGroupName(false)">FREE NC</button>
       </div>
 
-      <div id="waveConfigWrap">
-        <div class="row-2">
-          <div>
-            <label class="label">Concurrency Workers (1 - 100)</label>
-            <input id="totalAgents" type="number" min="1" max="100" value="10">
-          </div>
-          <div>
-            <label class="label">Wave Delay (100 - 5000 ms)</label>
-            <input id="delayMs" type="number" min="100" max="5000" value="500">
-          </div>
-        </div>
+      <div id="bannerSettings" class="banner"></div>
 
-        <label class="label">Payload Message / Hindi TTS Script (Synced with xns.txt)</label>
-        <textarea id="msgText" placeholder="Enter text message (or Hindi TTS script for TTS EXE Mode)..."></textarea>
+      <div class="big-actions">
+        <button id="btnVerify" type="button" class="btn-main btn-verify" onclick="verifySetup()">1. Probe &amp; Verify</button>
+        <button type="button" class="btn-main btn-start" onclick="startLoop()">2. Start Wave Loop</button>
       </div>
-
-      <div id="songHintBox" class="info-hint">
-        🎵 <strong>SONG &amp; YT VIDEO MODE SELECTED:</strong> Bas <strong>1. PROBE &amp; AUTO-START SONG</strong> dabate hi bot live ho jayega. Group mein koi bhi <code>!xnssong &lt;song name&gt;</code> (audio) ya <code>!xyt &lt;song name&gt;</code> (video) likhega toh bot download karke group mein bhej dega.
-      </div>
-
-      <div id="userbotHintBox" class="info-hint green">
-        ⚡ <strong>XNS V2 IG COMMANDS (!P 1 TO !P 6):</strong><br>
-        <code>!help</code>, <code>!p 2..6</code>, <code>!xyt</code>, <code>!xsong</code>, <code>!clone</code>, <code>!res</code>, <code>!cloneall</code>, <code>!resall</code>, <code>!autoreply</code>, <code>!delreply</code>, <code>!listreplies</code>, <code>!showbots</code>, <code>!delbot</code>, <code>!mainbot</code>, <code>!botstat</code>, <code>!rotate</code>, <code>!say</code>, <code>!reactall</code>, <code>!sall</code>, <code>!reel</code>, <code>!pro</code>, <code>!gcs</code>, <code>!active</code>, <code>!ses</code>, <code>!eco</code>, <code>!rage</code>
-      </div>
-    </div>
-
-    <div id="banner" class="banner"></div>
-
-    <div class="actions">
-      <button id="btnVerify" class="btn btn-verify" onclick="verifySetup()">1. Probe &amp; Verify</button>
-      <button id="btnStart" class="btn btn-start" onclick="startLoop()">2. Start Wave Loop</button>
-      <button id="btnStop" class="btn btn-stop" onclick="stopLoop()">Stop</button>
-    </div>
-
-    <div class="sub-box">
-      <div class="sub-head">
-        <span>03. ACTIVE IDs &amp; LIVE PER-ID TELEMETRY</span>
-        <span id="waveCounter">WAVE: 0</span>
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th>Account</th>
-            <th>Workers</th>
-            <th>Sent</th>
-            <th>Fail</th>
-            <th>Status</th>
-          </tr>
-        </thead>
-        <tbody id="accTable">
-          <tr><td colspan="5" style="color:#64748b;">No accounts verified yet.</td></tr>
-        </tbody>
-      </table>
-    </div>
-
-    <div class="sub-box">
-      <div class="sub-head">
-        <span>04. LIVE EXECUTION CONSOLE</span>
-        <button type="button" class="mini-btn del" onclick="clearLogs()">CLEAR LOGS</button>
-      </div>
-      <div id="logBox" class="log-box">System ready. Add Session IDs, choose a mode, and click Probe &amp; Verify...</div>
     </div>
   </div>
+
+  <!-- TAB 3: TEXT & MODES -->
+  <div id="viewModes" style="display:none;">
+    <div class="panel-card">
+      <div class="sec-title"><span>SELECT EXECUTION MODE</span></div>
+      <div class="mode-grid">
+        <div id="mCardNormal" class="mode-card active" onclick="selectMode('normal')">
+          <span class="mode-t">NORMAL</span>
+          <span class="mode-d">Text broadcast wave</span>
+        </div>
+        <div id="mCardSlide" class="mode-card" onclick="selectMode('slide')">
+          <span class="mode-t">SLIDE</span>
+          <span class="mode-d">Swipe-quote replies</span>
+        </div>
+        <div id="mCardTts" class="mode-card" onclick="selectMode('tts')">
+          <span class="mode-t">TTS EXE</span>
+          <span class="mode-d">Hindi Voice Notes</span>
+        </div>
+        <div id="mCardSong" class="mode-card" onclick="selectMode('song')">
+          <span class="mode-t">SONG / YT</span>
+          <span class="mode-d">!xnssong &amp; !xyt</span>
+        </div>
+        <div id="mCardUserbot" class="mode-card" onclick="selectMode('userbot')">
+          <span class="mode-t">XNS V2 IG</span>
+          <span class="mode-d">Full ECO/RAGE Bot</span>
+        </div>
+      </div>
+
+      <div class="grid-2" style="margin-top:8px;">
+        <div>
+          <label class="lbl">Agents / Workers (1 - 100)</label>
+          <input id="totalAgents" type="number" min="1" max="100" value="2">
+        </div>
+        <div>
+          <label class="lbl">Wave Delay (100 - 5000 ms)</label>
+          <input id="delayMs" type="number" min="100" max="5000" value="500" oninput="updateTimingVisual()">
+        </div>
+      </div>
+
+      <label class="lbl">Payload Message / Hindi TTS Script (xns.txt)</label>
+      <textarea id="msgText" placeholder="Enter message or Hindi TTS script..."></textarea>
+
+      <div style="margin-top:10px; font-size:11px; color:#94a3b8; line-height:1.5;">
+        ⚡ <strong>XNS V2 IG Commands:</strong> <code>!help</code>, <code>!p 1..6</code>, <code>!xyt</code>, <code>!xsong</code>, <code>!reel</code>, <code>!pro</code>, <code>!clone</code>, <code>!res</code>, <code>!ncp</code>, <code>!freenc</code>, <code>!eco</code>, <code>!rage</code>
+      </div>
+
+      <div id="bannerModes" class="banner"></div>
+
+      <div class="big-actions">
+        <button type="button" class="btn-main btn-verify" onclick="verifySetup()">Probe &amp; Verify</button>
+        <button type="button" class="btn-main btn-start" onclick="startLoop()">Start Selected Mode</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 4: LIVE LOGS -->
+  <div id="viewLogs" style="display:none;">
+    <div class="panel-card">
+      <div class="sec-title">
+        <span>LIVE EXECUTION CONSOLE</span>
+        <button type="button" class="mini-btn del" onclick="clearLogs()">CLEAR LOGS</button>
+      </div>
+      <div id="logBox" class="log-box">System ready...</div>
+    </div>
+  </div>
+
 </div>
 
 <script>
 let panelUnlocked = false;
 let pollTimer = null;
 let selectedMode = 'normal';
+let activeTab = 'accounts';
 
 function togglePassMask(btn) {
   const inp = document.getElementById('panelPassInput');
@@ -3829,9 +4174,7 @@ async function verifyPanelPass() {
 
   if (!pwd) {
     errEl.textContent = '⚠️ PLEASE ENTER PASSWORD!';
-    box.classList.remove('shake');
-    void box.offsetWidth;
-    box.classList.add('shake');
+    box.classList.remove('shake'); void box.offsetWidth; box.classList.add('shake');
     return;
   }
 
@@ -3842,18 +4185,14 @@ async function verifyPanelPass() {
       body: JSON.stringify({password: pwd})
     });
     const data = await res.json();
-
     if (!data.ok) {
-      errEl.textContent = '❌ ACCESS DENIED // WRONG PASSWORD';
+      errEl.textContent = '❌ ACCESS DENIED // INVALID PASSWORD';
       inp.value = '';
       inp.focus();
-      box.classList.remove('shake');
-      void box.offsetWidth;
-      box.classList.add('shake');
+      box.classList.remove('shake'); void box.offsetWidth; box.classList.add('shake');
       return;
     }
 
-    // Correct Password -> Show WELCOME TO XNS IG PANEL Animation
     panelUnlocked = true;
     errEl.textContent = '';
     document.getElementById('loginFormWrap').style.display = 'none';
@@ -3861,10 +4200,9 @@ async function verifyPanelPass() {
 
     setTimeout(() => {
       document.getElementById('authOverlay').classList.add('hidden');
-      document.getElementById('mainShell').style.display = 'block';
+      document.getElementById('mainShell').style.display = 'flex';
       initMainPanel();
-    }, 1750);
-
+    }, 1700);
   } catch (e) {
     errEl.textContent = '❌ Connection error: ' + e;
   }
@@ -3876,49 +4214,54 @@ async function initMainPanel() {
     const data = await res.json();
     document.getElementById('msgText').value = data.default_msg || '';
   } catch (e) {}
+  updateTimingVisual();
   pollState();
-  if (!pollTimer) {
-    pollTimer = setInterval(pollState, 400);
-  }
+  if (!pollTimer) pollTimer = setInterval(pollState, 450);
+}
+
+function switchTab(tab) {
+  activeTab = tab;
+  document.getElementById('viewAccounts').style.display = (tab === 'accounts') ? 'block' : 'none';
+  document.getElementById('viewSettings').style.display = (tab === 'settings') ? 'block' : 'none';
+  document.getElementById('viewModes').style.display = (tab === 'modes') ? 'block' : 'none';
+  document.getElementById('viewLogs').style.display = (tab === 'logs') ? 'block' : 'none';
+
+  document.getElementById('tabBtnAccounts').className = 'nav-tab' + (tab === 'accounts' ? ' active' : '');
+  document.getElementById('tabBtnSettings').className = 'nav-tab' + (tab === 'settings' ? ' active' : '');
+  document.getElementById('tabBtnModes').className = 'nav-tab' + (tab === 'modes' ? ' active' : '');
+  document.getElementById('tabBtnLogs').className = 'nav-tab' + (tab === 'logs' ? ' active' : '');
 }
 
 function selectMode(mode) {
   selectedMode = mode;
-  document.getElementById('cardNormal').className = 'mode-card' + (mode === 'normal' ? ' active-normal' : '');
-  document.getElementById('cardSlide').className = 'mode-card' + (mode === 'slide' ? ' active-slide' : '');
-  document.getElementById('cardTts').className = 'mode-card' + (mode === 'tts' ? ' active-tts' : '');
-  document.getElementById('cardSong').className = 'mode-card' + (mode === 'song' ? ' active-song' : '');
-  document.getElementById('cardUserbot').className = 'mode-card' + (mode === 'userbot' ? ' active-userbot' : '');
+  ['normal', 'slide', 'tts', 'song', 'userbot'].forEach(m => {
+    const el = document.getElementById('mCard' + m.charAt(0).toUpperCase() + m.slice(1));
+    if (el) el.className = 'mode-card' + (m === mode ? ' active' : '');
+  });
+  document.getElementById('userbotAdminWrap').style.display = (mode === 'userbot') ? 'block' : 'none';
+  const lbl = mode === 'tts' ? 'TTS EXE' : (mode === 'userbot' ? 'XNS V2 IG' : mode.toUpperCase());
+  document.getElementById('topModePill').textContent = 'MODE: ' + lbl;
+  document.getElementById('tabBadgeMode').textContent = lbl;
+}
 
-  const isSong = (mode === 'song');
-  const isUserbot = (mode === 'userbot');
-  const hideWave = (isSong || isUserbot);
-
-  document.getElementById('waveConfigWrap').style.display = hideWave ? 'none' : 'block';
-  document.getElementById('songHintBox').style.display = isSong ? 'block' : 'none';
-  document.getElementById('userbotHintBox').style.display = isUserbot ? 'block' : 'none';
-  document.getElementById('userbotAdminWrap').style.display = isUserbot ? 'block' : 'none';
-
-  if (isSong) document.getElementById('btnVerify').textContent = '1. Probe & Auto-Start Song';
-  else if (isUserbot) document.getElementById('btnVerify').textContent = '1. Probe & Start XNS V2';
-  else document.getElementById('btnVerify').textContent = '1. Probe & Verify';
-
-  const label = mode === 'tts' ? 'TTS EXE' : (mode === 'userbot' ? 'XNS V2 IG' : mode.toUpperCase());
-  document.getElementById('pillMode').textContent = 'MODE: ' + label;
+function updateTimingVisual() {
+  const d = parseInt(document.getElementById('delayMs').value || '500', 10);
+  const pct = Math.max(12, Math.min(100, Math.round(100 - ((d - 100) / 4900) * 85)));
+  document.getElementById('timingBarFill').style.width = pct + '%';
 }
 
 function addSessionRow(val = '') {
   const list = document.getElementById('sessionList');
   if (list.children.length >= 20) return;
   const row = document.createElement('div');
-  row.className = 'session-row';
+  row.className = 'flex-row';
   row.innerHTML = `
-    <input type="password" class="sess-input" placeholder="Paste Instagram sessionid cookie (masked)" value="${val}">
+    <input type="password" class="sess-input" placeholder="Paste Instagram sessionid cookie" value="${val}">
     <button type="button" class="mini-btn" onclick="toggleMask(this)">SHOW</button>
     <button type="button" class="mini-btn del" onclick="removeRow(this)">X</button>
   `;
   list.appendChild(row);
-  updateIdCounter();
+  document.getElementById('idCounter').textContent = list.children.length;
 }
 
 function toggleMask(btn) {
@@ -3929,34 +4272,26 @@ function toggleMask(btn) {
 
 function removeRow(btn) {
   const list = document.getElementById('sessionList');
-  if (list.children.length <= 1) {
-    list.querySelector('input').value = '';
-    return;
-  }
+  if (list.children.length <= 1) { list.querySelector('input').value = ''; return; }
   btn.parentElement.remove();
-  updateIdCounter();
-}
-
-function updateIdCounter() {
-  document.getElementById('idCounter').textContent = document.getElementById('sessionList').children.length;
+  document.getElementById('idCounter').textContent = list.children.length;
 }
 
 function showBanner(type, msg) {
-  const b = document.getElementById('banner');
-  b.className = 'banner ' + type;
-  b.textContent = msg;
+  ['bannerSettings', 'bannerModes'].forEach(id => {
+    const b = document.getElementById(id);
+    if (b) { b.className = 'banner ' + type; b.textContent = msg; }
+  });
 }
 
 async function verifySetup() {
   if (!panelUnlocked) return;
   const sessions = Array.from(document.querySelectorAll('.sess-input')).map(i => i.value.trim()).filter(Boolean);
   const groupUrl = document.getElementById('groupUrl').value.trim();
-  const totalAgents = parseInt(document.getElementById('totalAgents').value || '10', 10);
+  const totalAgents = parseInt(document.getElementById('totalAgents').value || '2', 10);
   const adminUser = document.getElementById('adminUsername').value.trim();
 
-  showBanner('ok', 'Probing Session IDs and verifying target group...');
-  document.getElementById('btnVerify').disabled = true;
-
+  showBanner('ok', 'Probing Session IDs & syncing profile cards...');
   try {
     const res = await fetch('/api/verify', {
       method: 'POST',
@@ -3972,19 +4307,14 @@ async function verifySetup() {
     const data = await res.json();
     if (!data.ok) {
       showBanner('err', data.error);
-    } else if (data.auto_started && selectedMode === 'userbot') {
-      showBanner('ok', 'XNS V2 IG active! Group chat mein !help ya !xyt <song> bhejo.');
-    } else if (data.auto_started && selectedMode === 'song') {
-      showBanner('ok', 'SONG MODE active! Group mein "!xnssong <song>" ya "!xyt <song>" bhejo.');
     } else {
-      showBanner('ok', 'Verified! Ab "2. START WAVE LOOP" dabao.');
+      showBanner('ok', 'Verified! Accounts & Group synced.');
+      switchTab('accounts');
     }
   } catch (e) {
-    showBanner('err', 'Request error: ' + e);
-  } finally {
-    document.getElementById('btnVerify').disabled = false;
-    pollState();
+    showBanner('err', 'Error: ' + e);
   }
+  pollState();
 }
 
 async function lockGroupName(enable) {
@@ -3996,11 +4326,8 @@ async function lockGroupName(enable) {
     body: JSON.stringify({new_name: newName, enable})
   });
   const data = await res.json();
-  if (!data.ok) {
-    showBanner('err', data.error);
-  } else {
-    showBanner('ok', enable ? ('Group name locked to: "' + newName + '" (Auto-revert active)') : 'Group name lock disabled.');
-  }
+  if (!data.ok) showBanner('err', data.error);
+  else showBanner('ok', enable ? ('NC Guard Locked: "' + newName + '"') : 'NC Guard Unlocked.');
   pollState();
 }
 
@@ -4009,24 +4336,16 @@ async function startLoop() {
   const msg = document.getElementById('msgText').value;
   const delayMs = parseInt(document.getElementById('delayMs').value || '500', 10);
   const newGroupName = document.getElementById('groupNewName').value.trim();
-  if (selectedMode === 'tts') {
-    showBanner('ok', 'Synthesizing Hindi TTS voice & encoding AAC MP4...');
-  }
   const res = await fetch('/api/start', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({msg, delay_ms: delayMs, new_group_name: newGroupName, mode: selectedMode})
   });
   const data = await res.json();
-  if (!data.ok) {
-    showBanner('err', data.error);
-  } else if (selectedMode === 'userbot') {
-    showBanner('ok', 'XNS V2 IG active! Group chat mein !help ya !xyt <song> bhejo.');
-  } else if (selectedMode === 'song') {
-    showBanner('ok', 'SONG MODE active! Group mein "!xnssong <song>" ya "!xyt <song>" bhejo.');
-  } else {
-    const label = selectedMode === 'tts' ? 'TTS EXE' : selectedMode.toUpperCase();
-    showBanner('ok', label + ' MODE active! Press STOP to halt.');
+  if (!data.ok) showBanner('err', data.error);
+  else {
+    showBanner('ok', 'Started ' + selectedMode.toUpperCase() + ' mode!');
+    switchTab('accounts');
   }
   pollState();
 }
@@ -4034,7 +4353,7 @@ async function startLoop() {
 async function stopLoop() {
   if (!panelUnlocked) return;
   await fetch('/api/stop', {method: 'POST'});
-  showBanner('err', 'Execution halted.');
+  showBanner('err', 'All active waves stopped.');
   pollState();
 }
 
@@ -4044,82 +4363,191 @@ async function clearLogs() {
   document.getElementById('logBox').innerHTML = 'Logs cleared.';
 }
 
+async function accAction(action, index) {
+  if (!panelUnlocked) return;
+  if (action === 'logs') {
+    switchTab('logs');
+    return;
+  }
+  const res = await fetch('/api/account_action', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({action, index})
+  });
+  const data = await res.json();
+  if (action === 'scan_gcs' && data.ok) {
+    const wrap = document.getElementById('scannedGcWrap');
+    const listEl = document.getElementById('scannedGcList');
+    document.getElementById('scannedGcTitle').textContent = `📂 SCANNED GCs (@${data.username} - ${data.gcs.length} found)`;
+    if (!data.gcs.length) {
+      listEl.innerHTML = '<div style="color:#94a3b8;font-size:11px;">No Group Chats found on this account.</div>';
+    } else {
+      listEl.innerHTML = data.gcs.map((g, idx) => `
+        <div class="gc-picker-item">
+          <div>
+            <strong style="color:#fcd34d;">${idx + 1}. ${g.title}</strong><br>
+            <span style="color:#64748b;font-size:10px;">ID: ${g.id} • ${g.members} members</span>
+          </div>
+          <button type="button" class="mini-btn lock" onclick="pickTargetGc('${g.id}', ${JSON.stringify(g.title)})">USE GC</button>
+        </div>
+      `).join('');
+    }
+    wrap.style.display = 'block';
+  }
+  pollState();
+}
+
+async function pickTargetGc(tid, title) {
+  await fetch('/api/select_gc', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({thread_id: tid, thread_title: title})
+  });
+  document.getElementById('scannedGcWrap').style.display = 'none';
+  pollState();
+}
+
+function escHtml(str) {
+  return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 async function pollState() {
   if (!panelUnlocked) return;
+  const t0 = performance.now();
   try {
     const res = await fetch('/api/state');
     const s = await res.json();
+    const rtt = Math.max(2, Math.round(performance.now() - t0));
 
-    const pillStatus = document.getElementById('pillStatus');
-    const statusText = document.getElementById('statusText');
+    document.getElementById('pingBadge').textContent = `ONLINE (${rtt}ms)`;
+    const activeLbl = s.mode === 'tts' ? 'TTS EXE' : (s.mode === 'userbot' ? 'XNS V2 IG' : s.mode.toUpperCase());
+    document.getElementById('topModePill').textContent = 'MODE: ' + (s.running ? activeLbl : (selectedMode === 'tts' ? 'TTS EXE' : (selectedMode === 'userbot' ? 'XNS V2 IG' : selectedMode.toUpperCase())));
+    document.getElementById('tabBadgeMode').textContent = s.running ? activeLbl : selectedMode.toUpperCase();
+
+    const runPill = document.getElementById('runStatePill');
     if (s.running) {
-      pillStatus.className = 'pill status-run';
-      statusText.textContent = 'RUNNING';
-      const activeLbl = s.mode === 'tts' ? 'TTS EXE' : (s.mode === 'userbot' ? 'XNS V2 IG' : s.mode.toUpperCase());
-      let extra = '';
-      if (s.mode === 'slide') extra = ` (${s.slide_targets_count} targets)`;
-      if (s.mode === 'song') extra = ` (${s.songs_served} media)`;
-      if (s.mode === 'userbot') extra = ` [${(s.bot_mode || 'eco').toUpperCase()}]`;
-      document.getElementById('pillMode').textContent = 'MODE: ' + activeLbl + extra;
+      runPill.textContent = '● RUNNING';
+      runPill.style.borderColor = '#10b981';
+      runPill.style.color = '#34d399';
     } else {
-      pillStatus.className = 'pill status-idle';
-      statusText.textContent = 'IDLE';
-      const selLbl = selectedMode === 'tts' ? 'TTS EXE' : (selectedMode === 'userbot' ? 'XNS V2 IG' : selectedMode.toUpperCase());
-      document.getElementById('pillMode').textContent = 'MODE: ' + selLbl;
+      runPill.textContent = '● IDLE';
+      runPill.style.borderColor = 'rgba(56, 189, 248, 0.3)';
+      runPill.style.color = '#7dd3fc';
     }
 
-    document.getElementById('pillIds').textContent = 'VERIFIED IDs: ' + s.verified_ids;
-    document.getElementById('pillAgents').textContent = 'WORKERS: ' + s.total_agents;
-    document.getElementById('pillSent').textContent = 'SENT: ' + s.sent_count;
-    document.getElementById('pillFailed').textContent = 'FAILED: ' + s.failed_count;
+    document.getElementById('tabBadgeAccounts').textContent = `${s.verified_ids} Active`;
+    document.getElementById('tabBadgeLogs').textContent = `${s.logs.length}`;
 
-    if (s.mode === 'userbot' && s.admin_username) {
-      const reactTag = s.auto_react_emoji ? ` | REACT:${s.auto_react_emoji}` : '';
-      document.getElementById('waveCounter').textContent = `ADMIN: @${s.admin_username} | CO: ${s.coadmins.length}${reactTag}`;
-    } else if (s.mode === 'song') {
-      document.getElementById('waveCounter').textContent = 'MEDIA SENT: ' + s.songs_served;
+    const gcBox = document.getElementById('targetGcBox');
+    if (s.thread_id) {
+      gcBox.textContent = `1 GC • ${s.thread_title} (${s.thread_id})`;
     } else {
-      document.getElementById('waveCounter').textContent = 'WAVE: ' + s.wave_count;
+      gcBox.textContent = '0 GC • Not verified yet (Go to Settings)';
     }
 
-    const pillNc = document.getElementById('pillNc');
+    document.getElementById('variableBox').textContent =
+      `Agents: ${s.total_agents} | Sent: ${s.sent_count} | Failed: ${s.failed_count} | NC Reverts: ${s.nc_reverts}`;
+
+    const ncStrip = document.getElementById('ncGuardStrip');
     if (s.name_lock_active) {
-      pillNc.textContent = 'NC GUARD: LOCKED (' + s.nc_reverts + ' reverts)';
+      ncStrip.className = 'nc-strip';
+      ncStrip.textContent = `NC Guard locked: "${s.locked_name}"`;
     } else {
-      pillNc.textContent = 'NC GUARD: OFF';
+      ncStrip.className = 'nc-strip off';
+      ncStrip.textContent = 'NC Guard unlocked (Use !ncp or Settings to lock group name)';
     }
 
-    const gb = document.getElementById('groupBadge');
-    if (s.thread_title) {
-      gb.className = 'badge ok';
-      gb.textContent = 'GROUP: ' + s.thread_title;
+    const container = document.getElementById('accCardsContainer');
+    if (!s.accounts || s.accounts.length === 0) {
+      container.innerHTML = `
+        <div class="panel-card" style="text-align:center; color:#94a3b8; font-size:12px;">
+          No active accounts yet. Open <strong>Setup / Settings</strong> tab to add Session IDs &amp; Probe!
+        </div>
+      `;
     } else {
-      gb.className = 'badge';
-      gb.textContent = 'NOT VERIFIED';
-    }
+      container.innerHTML = s.accounts.map((a, idx) => {
+        const privHtml = a.is_private
+          ? `<span class="privacy-pill priv">🔒 Private</span>`
+          : `<span class="privacy-pill pub">🌐 Public</span>`;
+        const avatarHtml = a.avatar
+          ? `<img src="${a.avatar}" alt="@${escHtml(a.username)}">`
+          : escHtml(a.username.charAt(0).toUpperCase());
+        const bioText = a.bio
+          ? escHtml(a.bio)
+          : 'No bio on Instagram profile — click ↻ SYNC to refresh profile data.';
+        const readyLabel = a.paused ? 'Paused (0 Agents)' : `Ready (${a.agents} Agents)`;
+        const stopBtnLabel = a.paused ? '▶ RESUME' : '■ STOP';
 
-    const tbody = document.getElementById('accTable');
-    if (s.accounts.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="5" style="color:#64748b;">No accounts verified yet.</td></tr>';
-    } else {
-      tbody.innerHTML = s.accounts.map(a => {
-        const badgeCls = (a.status.startsWith('STOP') || a.status.startsWith('ERR')) ? 'badge bad' : 'badge ok';
         return `
-          <tr>
-            <td><strong style="color:#f8fafc;">@${a.username}</strong><br><span style="color:#64748b;font-size:10.5px;">${a.mask}</span></td>
-            <td style="color:#7dd3fc;font-weight:700;">${a.agents}</td>
-            <td style="color:#34d399;font-weight:700;">${a.sent}</td>
-            <td style="color:#fb7185;font-weight:700;">${a.failed}</td>
-            <td><span class="${badgeCls}">${a.status}</span></td>
-          </tr>
+          <div class="acc-card">
+            <div class="acc-top-bar">
+              <div class="acc-top-left">
+                <span class="acc-tag">ACC${idx + 1}</span>
+                <span class="acc-ready-pill">${readyLabel}</span>
+              </div>
+              <div class="acc-top-right">
+                <button type="button" class="btn-sync" onclick="accAction('sync', ${idx})">↻ SYNC</button>
+                <button type="button" class="btn-close-acc" onclick="accAction('remove', ${idx})">×</button>
+              </div>
+            </div>
+
+            <div class="acc-profile-row">
+              <div class="avatar-ring">
+                <div class="avatar-inner">${avatarHtml}</div>
+              </div>
+              <div>
+                <div class="acc-handle-row">
+                  <span class="acc-handle">@${escHtml(a.username)}</span>
+                  ${privHtml}
+                </div>
+                <div class="acc-uid-line">@${escHtml(a.username)} • UID: ${escHtml(a.pk)} • ${escHtml(a.uptime)}</div>
+              </div>
+            </div>
+
+            <div class="acc-action-pills">
+              <button type="button" class="act-pill scan" onclick="accAction('scan_gcs', ${idx})">SCAN GCs</button>
+              <button type="button" class="act-pill stop" onclick="accAction('stop', ${idx})">${stopBtnLabel}</button>
+              <button type="button" class="act-pill" onclick="accAction('test_dm', ${idx})">TEST DM</button>
+              <button type="button" class="act-pill" onclick="accAction('test_nc', ${idx})">TEST NC</button>
+              <button type="button" class="act-pill" onclick="accAction('logs', ${idx})">LOGS</button>
+            </div>
+
+            <div class="bio-box">${bioText}</div>
+
+            <div class="stat-mini-pills">
+              <span class="sm-pill">Followers ${a.followers}</span>
+              <span class="sm-pill">Following ${a.following}</span>
+              <span class="sm-pill">Posts ${a.posts}</span>
+              <span class="sm-pill mode-badge">Modes DM NC</span>
+            </div>
+
+            <div class="acc-counters-grid">
+              <div>
+                <span class="cnt-num" style="color:#10b981;">${a.sent}</span>
+                <span class="cnt-lbl">Sent</span>
+              </div>
+              <div>
+                <span class="cnt-num" style="color:#f43f5e;">${a.failed}</span>
+                <span class="cnt-lbl">Failed</span>
+              </div>
+              <div>
+                <span class="cnt-num" style="color:#38bdf8;">${a.nc_done}</span>
+                <span class="cnt-lbl">NC Done</span>
+              </div>
+              <div>
+                <span class="cnt-num" style="color:#f59e0b;">${a.nc_fail}</span>
+                <span class="cnt-lbl">NC Fail</span>
+              </div>
+            </div>
+          </div>
         `;
       }).join('');
     }
 
     const logBox = document.getElementById('logBox');
-    if (s.logs.length > 0) {
+    if (s.logs && s.logs.length > 0) {
       logBox.innerHTML = s.logs.map(l =>
-        `<div class="log-${l.level}">[${l.time}] [${l.level}] ${l.text}</div>`
+        `<div class="log-${l.level}">[${l.time}] [${l.level}] ${escHtml(l.text)}</div>`
       ).join('');
     }
   } catch (e) {}
@@ -4206,6 +4634,29 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(res)
         elif self.path == '/api/clear_logs':
             self._send_json(ENGINE.clear_logs())
+        elif self.path == '/api/account_action':
+            act = data.get('action', '')
+            idx = int(data.get('index', -1))
+            if act == 'sync':
+                self._send_json(ENGINE.sync_account_action(idx))
+            elif act == 'remove':
+                self._send_json(ENGINE.remove_account_action(idx))
+            elif act == 'scan_gcs':
+                self._send_json(ENGINE.scan_gcs_for_account(idx))
+            elif act == 'stop':
+                self._send_json(ENGINE.stop_single_account(idx))
+            elif act == 'test_dm':
+                self._send_json(ENGINE.test_dm_account(idx))
+            elif act == 'test_nc':
+                self._send_json(ENGINE.test_nc_account(idx))
+            else:
+                self._send_json({'ok': False, 'error': 'Unknown action'})
+        elif self.path == '/api/select_gc':
+            res = ENGINE.select_gc_from_ui(
+                data.get('thread_id', ''),
+                data.get('thread_title', ''),
+            )
+            self._send_json(res)
         else:
             self.send_error(404)
 
@@ -4214,7 +4665,7 @@ def main():
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     display_host = '127.0.0.1' if HOST == '0.0.0.0' else HOST
     url = f'http://{display_host}:{PORT}/'
-    print(f'===== XNS V2 IG WEB DASHBOARD RUNNING AT {url} =====', flush=True)
+    print(f'===== XNS ABBU IG WEB DASHBOARD RUNNING AT {url} =====', flush=True)
     print('Browser window opening automatically... (Press Ctrl+C to close server)', flush=True)
     threading.Timer(0.5, lambda: webbrowser.open(url)).start()
     try:
@@ -4222,7 +4673,7 @@ def main():
     except KeyboardInterrupt:
         ENGINE.stop_loop()
         server.server_close()
-        print('\n[XNS V2 IG] Server closed.', flush=True)
+        print('\n[XNS ABBU IG] Server closed.', flush=True)
 
 
 if __name__ == '__main__':
